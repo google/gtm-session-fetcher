@@ -3872,6 +3872,157 @@ typedef void (^StopFetchingCallbackTestBlock)(GTMSessionFetcher *fetcher);
   }
 }
 
+// Guard against a data race / use-after-free when -stopFetching (which clears callback block
+// properties via -releaseCallbacks outside @synchronized(self)) runs concurrently with
+// NSURLSession delegate methods reading those callback blocks on the session delegate queue.
+// Blocks capture mutable state so they are heap-allocated (__NSMallocBlock__) and subject to
+// deallocation when released by -stopFetching.
+- (void)testConcurrentDelegateCallbacksAndStopFetching {
+  NSURL *testURL = [NSURL URLWithString:@"https://example.com/test"];
+  NSHTTPURLResponse *fakeResponse = [[NSHTTPURLResponse alloc] initWithURL:testURL
+                                                                statusCode:200
+                                                               HTTPVersion:@"HTTP/1.1"
+                                                              headerFields:nil];
+  NSData *fakeData = [@"hello" dataUsingEncoding:NSUTF8StringEncoding];
+  NSCachedURLResponse *fakeCachedResponse =
+      [[NSCachedURLResponse alloc] initWithResponse:fakeResponse data:fakeData];
+  NSURLProtectionSpace *fakeSpace =
+      [[NSURLProtectionSpace alloc] initWithHost:@"example.com"
+                                            port:443
+                                        protocol:NSURLProtectionSpaceHTTPS
+                                           realm:nil
+                            authenticationMethod:NSURLAuthenticationMethodDefault];
+  NSURLAuthenticationChallenge *fakeChallenge =
+      [[NSURLAuthenticationChallenge alloc] initWithProtectionSpace:fakeSpace
+                                                 proposedCredential:nil
+                                                previousFailureCount:0
+                                                    failureResponse:nil
+                                                              error:nil
+                                                             sender:(id)self];
+  // NSURLSessionTaskMetrics's -init is deprecated ("Not supported"), and
+  // URLSession:task:didFinishCollectingMetrics: only forwards the parameter to
+  // metricsCollectionBlock, so a placeholder object suffices.
+  NSURLSessionTaskMetrics *fakeMetrics = (NSURLSessionTaskMetrics *)[[NSObject alloc] init];
+  NSURLSession *dummySession = [NSURLSession sharedSession];
+  NSURLSessionDataTask *dummyDataTask = [dummySession dataTaskWithURL:testURL];
+  NSURLSessionDownloadTask *dummyDownloadTask = [dummySession downloadTaskWithURL:testURL];
+
+  dispatch_queue_t concurrentQueue =
+      dispatch_queue_create("com.google.GTMSessionFetcher.raceTest", DISPATCH_QUEUE_CONCURRENT);
+  dispatch_queue_t callbackQueue =
+      dispatch_queue_create("com.google.GTMSessionFetcher.callback", DISPATCH_QUEUE_SERIAL);
+
+  const int kIterations = 200;
+  for (int i = 0; i < kIterations; i++) {
+    @autoreleasepool {
+      GTMSessionFetcher *fetcher = [GTMSessionFetcher fetcherWithURL:testURL];
+      fetcher.callbackQueue = callbackQueue;
+
+      // Capture a mutable object in each block so ARC allocates __NSMallocBlock__ instances on the
+      // heap that are freed when -stopFetching releases its callback blocks.
+      NSMutableData *capturedState = [NSMutableData dataWithLength:64];
+      fetcher.didReceiveResponseBlock = ^(NSURLResponse *response,
+                                          GTMSessionFetcherDidReceiveResponseDispositionBlock disp) {
+        [capturedState length];
+        disp(NSURLSessionResponseAllow);
+      };
+      fetcher.accumulateDataBlock = ^(NSData *buffer) {
+        [capturedState length];
+      };
+      fetcher.receivedProgressBlock = ^(int64_t bytesWritten, int64_t totalBytesWritten) {
+        [capturedState length];
+      };
+      fetcher.sendProgressBlock = ^(int64_t bytesSent, int64_t totalSent, int64_t expected) {
+        [capturedState length];
+      };
+      fetcher.downloadProgressBlock = ^(int64_t written, int64_t total, int64_t expected) {
+        [capturedState length];
+      };
+      fetcher.willCacheURLResponseBlock =
+          ^(NSCachedURLResponse *proposed, GTMSessionFetcherWillCacheURLResponseResponse resp) {
+            [capturedState length];
+            resp(proposed);
+          };
+      fetcher.metricsCollectionBlock = ^(NSURLSessionTaskMetrics *metrics) {
+        [capturedState length];
+      };
+      fetcher.retryBlock =
+          ^(BOOL suggestedWillRetry, NSError *error, GTMSessionFetcherRetryResponse resp) {
+            [capturedState length];
+            resp(NO);
+          };
+      fetcher.challengeBlock =
+          ^(GTMSessionFetcher *f, NSURLAuthenticationChallenge *ch,
+            void (^dispHandler)(NSURLSessionAuthChallengeDisposition, NSURLCredential *)) {
+            [capturedState length];
+            dispHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+          };
+
+      dispatch_group_t group = dispatch_group_create();
+      dispatch_semaphore_t readySemaphore = dispatch_semaphore_create(0);
+      dispatch_semaphore_t goSemaphore = dispatch_semaphore_create(0);
+      const int64_t kTimeoutNanoseconds = 10 * NSEC_PER_SEC;
+
+      dispatch_group_async(group, concurrentQueue, ^{
+        dispatch_semaphore_signal(readySemaphore);
+        dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, kTimeoutNanoseconds);
+        XCTAssertEqual(dispatch_semaphore_wait(goSemaphore, timeout), 0);
+        [fetcher stopFetching];
+      });
+
+      dispatch_group_async(group, concurrentQueue, ^{
+        dispatch_semaphore_signal(readySemaphore);
+        dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, kTimeoutNanoseconds);
+        XCTAssertEqual(dispatch_semaphore_wait(goSemaphore, timeout), 0);
+        id<NSURLSessionDataDelegate, NSURLSessionDownloadDelegate> sessionDelegate =
+            (id<NSURLSessionDataDelegate, NSURLSessionDownloadDelegate>)fetcher;
+        [sessionDelegate URLSession:dummySession
+                           dataTask:dummyDataTask
+                 didReceiveResponse:fakeResponse
+                  completionHandler:^(NSURLSessionResponseDisposition disposition){
+                  }];
+        [sessionDelegate URLSession:dummySession
+                               task:dummyDataTask
+                    didSendBodyData:10
+                     totalBytesSent:10
+           totalBytesExpectedToSend:100];
+        [sessionDelegate URLSession:dummySession dataTask:dummyDataTask didReceiveData:fakeData];
+        [sessionDelegate URLSession:dummySession
+                           dataTask:dummyDataTask
+                  willCacheResponse:fakeCachedResponse
+                  completionHandler:^(NSCachedURLResponse *cachedResponse){
+                  }];
+        [sessionDelegate URLSession:dummySession
+                       downloadTask:dummyDownloadTask
+                       didWriteData:10
+                  totalBytesWritten:10
+          totalBytesExpectedToWrite:100];
+        [sessionDelegate URLSession:dummySession
+                               task:dummyDataTask
+                didReceiveChallenge:fakeChallenge
+                  completionHandler:^(NSURLSessionAuthChallengeDisposition disposition,
+                                      NSURLCredential *credential){
+                  }];
+        [sessionDelegate URLSession:dummySession
+                               task:dummyDataTask
+         didFinishCollectingMetrics:fakeMetrics];
+      });
+
+      // Wait for both worker blocks to be scheduled, then release them simultaneously.
+      dispatch_time_t readyTimeout = dispatch_time(DISPATCH_TIME_NOW, kTimeoutNanoseconds);
+      XCTAssertEqual(dispatch_semaphore_wait(readySemaphore, readyTimeout), 0);
+      XCTAssertEqual(dispatch_semaphore_wait(readySemaphore, readyTimeout), 0);
+      dispatch_semaphore_signal(goSemaphore);
+      dispatch_semaphore_signal(goSemaphore);
+
+      dispatch_time_t groupTimeout = dispatch_time(DISPATCH_TIME_NOW, kTimeoutNanoseconds);
+      XCTAssertEqual(dispatch_group_wait(group, groupTimeout), 0);
+      dispatch_sync(callbackQueue, ^{
+                    });
+    }
+  }
+}
+
 @end
 
 @interface TestAuthorizer ()

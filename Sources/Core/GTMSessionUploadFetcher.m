@@ -856,10 +856,22 @@ NSString *const kGTMSessionFetcherUploadInitialBackoffStartedNotification =
 #pragma mark Method overrides affecting the initial fetch only
 
 - (void)setCompletionHandler:(GTMSessionFetcherCompletionHandler)handler {
+  // Hold the previous block until after @synchronized(self) so it is released outside the lock.
+  __unused GTMSessionFetcherCompletionHandler NS_VALID_UNTIL_END_OF_SCOPE oldHandler;
   @synchronized(self) {
     GTMSessionMonitorSynchronized(self);
 
-    _delegateCompletionHandler = handler;
+    oldHandler = _delegateCompletionHandler;
+    _delegateCompletionHandler = [handler copy];
+  }
+  oldHandler = nil;
+}
+
+- (nullable GTMSessionFetcherCompletionHandler)delegateCompletionHandler {
+  @synchronized(self) {
+    GTMSessionMonitorSynchronized(self);
+
+    return _delegateCompletionHandler;
   }
 }
 
@@ -921,11 +933,15 @@ NSString *const kGTMSessionFetcherUploadInitialBackoffStartedNotification =
 
 - (void)setCancellationHandler:
     (nullable GTMSessionUploadFetcherCancellationHandler)cancellationHandler {
+  // Hold the previous block until after @synchronized(self) so it is released outside the lock.
+  __unused GTMSessionUploadFetcherCancellationHandler NS_VALID_UNTIL_END_OF_SCOPE oldHandler;
   @synchronized(self) {
     GTMSessionMonitorSynchronized(self);
 
-    _cancellationHandler = cancellationHandler;
+    oldHandler = _cancellationHandler;
+    _cancellationHandler = [cancellationHandler copy];
   }
+  oldHandler = nil;
 }
 
 - (nullable GTMSessionUploadFetcherCancellationHandler)cancellationHandler {
@@ -1152,16 +1168,33 @@ NSString *const kGTMSessionFetcherUploadInitialBackoffStartedNotification =
 }
 
 - (void)releaseUploadAndBaseCallbacks:(BOOL)shouldReleaseCancellation {
+  // Hold the queue and blocks until after @synchronized(self) so they are released outside the
+  // lock, since objects dealloc'd by the blocks being released may call back into the fetcher or
+  // fetcher service.
+  __unused dispatch_queue_t NS_VALID_UNTIL_END_OF_SCOPE holdCallbackQueue;
+  __unused GTMSessionFetcherCompletionHandler NS_VALID_UNTIL_END_OF_SCOPE holdCompletionHandler;
+  __unused GTMSessionUploadFetcherDataProvider NS_VALID_UNTIL_END_OF_SCOPE holdDataProvider;
+  __unused GTMSessionUploadFetcherCancellationHandler NS_VALID_UNTIL_END_OF_SCOPE
+      holdCancellationHandler;
   @synchronized(self) {
     GTMSessionMonitorSynchronized(self);
+
+    holdCallbackQueue = _delegateCallbackQueue;
+    holdCompletionHandler = _delegateCompletionHandler;
+    holdDataProvider = _uploadDataProvider;
 
     _delegateCallbackQueue = nil;
     _delegateCompletionHandler = nil;
     _uploadDataProvider = nil;
     if (shouldReleaseCancellation) {
+      holdCancellationHandler = _cancellationHandler;
       _cancellationHandler = nil;
     }
   }
+  holdCallbackQueue = nil;
+  holdCompletionHandler = nil;
+  holdDataProvider = nil;
+  holdCancellationHandler = nil;
 
   // Release the base class's callbacks, too, if needed.
   [self releaseCallbacks];
