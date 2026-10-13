@@ -843,8 +843,12 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
 
   // We authorize after setting up the http method and body in the request
   // because OAuth 1 may need to sign the request body
-  if (mayAuthorize && _authorizer && !isDataRequest) {
-    BOOL isAuthorized = [_authorizer isAuthorizedRequest:fetchRequest];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated"
+  id<GTMFetcherAuthorizationProtocol> authorizer = self.authorizer;
+#pragma clang diagnostic pop
+  if (mayAuthorize && authorizer && !isDataRequest) {
+    BOOL isAuthorized = [authorizer isAuthorizedRequest:fetchRequest];
     if (!isAuthorized) {
       // Authorization needed.
       //
@@ -2339,6 +2343,10 @@ NSData *_Nullable GTMDataFromInputStream(NSInputStream *inputStream, NSError **o
 
   GTMSessionFetcherService *service;
   NSMutableURLRequest *requestForStopAuth;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated"
+  id<GTMFetcherAuthorizationProtocol> authorizerForStopAuth;
+#pragma clang diagnostic pop
   void (^resumeBlock)(NSData *);
 
   // If the task or the retry timer is all that's retaining the fetcher,
@@ -2359,7 +2367,10 @@ NSData *_Nullable GTMDataFromInputStream(NSInputStream *inputStream, NSError **o
 
     service = _service;
     // Only will need to stop authorization if in an authorizing state.
-    requestForStopAuth = (_startingState == kStartingStateAuthorizing) ? _request : nil;
+    if (_startingState == kStartingStateAuthorizing) {
+      requestForStopAuth = _request;
+      authorizerForStopAuth = _authorizer;
+    }
 
     if (_sessionTask) {
       // In case cancelling the task or session calls this recursively, we want
@@ -2435,7 +2446,7 @@ NSData *_Nullable GTMDataFromInputStream(NSInputStream *inputStream, NSError **o
   }
 
   if (requestForStopAuth) {
-    [_authorizer stopAuthorizationForRequest:requestForStopAuth];
+    [authorizerForStopAuth stopAuthorizationForRequest:requestForStopAuth];
   }
 
   if (shouldReleaseCallbacks) {
@@ -3664,17 +3675,21 @@ static _Nullable id<GTMUIApplicationProtocol> gSubstituteUIApp;
   // Determine if a refreshed authorizer may avoid an authorization error
   BOOL willRetry = NO;
 
-  // We assume _authorizer is immutable after beginFetch, and _hasAttemptedAuthRefresh is modified
-  // only in this method, and this method is invoked on the serial delegate queue.
+  // _hasAttemptedAuthRefresh is modified only in this method, and this method is invoked on the
+  // serial delegate queue.
   //
   // We want to avoid calling the authorizer from inside a sync block.
-  BOOL isFirstAuthError = (_authorizer != nil && !_hasAttemptedAuthRefresh &&
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated"
+  id<GTMFetcherAuthorizationProtocol> authorizer = self.authorizer;
+#pragma clang diagnostic pop
+  BOOL isFirstAuthError = (authorizer != nil && !_hasAttemptedAuthRefresh &&
                            status == GTMSessionFetcherStatusUnauthorized);  // 401
 
   BOOL hasPrimed = NO;
   if (isFirstAuthError) {
-    if ([_authorizer respondsToSelector:@selector(primeForRefresh)]) {
-      hasPrimed = [_authorizer primeForRefresh];
+    if ([authorizer respondsToSelector:@selector(primeForRefresh)]) {
+      hasPrimed = [authorizer primeForRefresh];
     }
   }
 
@@ -4244,6 +4259,9 @@ static NSMutableDictionary *gSystemCompletionHandlers = nil;
 }
 
 - (void)setAuthorizer:(nullable id<GTMFetcherAuthorizationProtocol>)authorizer {
+  // Hold the previous authorizer until after @synchronized(self) so it is released outside the
+  // lock.
+  __unused id<GTMFetcherAuthorizationProtocol> NS_VALID_UNTIL_END_OF_SCOPE oldAuthorizer;
   @synchronized(self) {
     GTMSessionMonitorSynchronized(self);
 
@@ -4252,10 +4270,12 @@ static NSMutableDictionary *gSystemCompletionHandlers = nil;
         GTMSESSION_ASSERT_DEBUG(0,
                                 @"authorizer should not change after beginFetch has been invoked");
       } else {
+        oldAuthorizer = _authorizer;
         _authorizer = authorizer;
       }
     }
   }  // @synchronized(self)
+  oldAuthorizer = nil;
 }
 #pragma clang diagnostic pop
 
