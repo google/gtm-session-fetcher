@@ -436,7 +436,20 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
 
 - (void)beginFetchWithCompletionHandler:(nullable GTMSessionFetcherCompletionHandler)handler {
   GTMSessionCheckNotSynchronized(self);
-  _completionHandler = [handler copy];
+
+  // Hold any existing _completionHandler until after @synchronized(self) so it is released
+  // outside the lock. We cannot call -setCompletionHandler: here because GTMSessionUploadFetcher
+  // overrides -setCompletionHandler: to store the caller's overall upload completion handler into
+  // _delegateCompletionHandler while calling [super beginFetchWithCompletionHandler:] with its own
+  // internal initial-fetch completion handler.
+  __unused GTMSessionFetcherCompletionHandler NS_VALID_UNTIL_END_OF_SCOPE previousHandler;
+  @synchronized(self) {
+    GTMSessionMonitorSynchronized(self);
+
+    previousHandler = _completionHandler;
+    _completionHandler = [handler copy];
+  }
+  previousHandler = nil;
 
   // The user may have called setDelegate: earlier if they want to use other
   // delegate-style callbacks during the fetch; otherwise, the delegate is nil,
@@ -931,7 +944,7 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
     return;
   }
 
-  if (needsDataAccumulator && _accumulateDataBlock == nil) {
+  if (needsDataAccumulator && self.accumulateDataBlock == nil) {
     self.downloadedData = [NSMutableData data];
   }
   if (_taskDescription) {
@@ -942,19 +955,22 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
   }
 
 #if GTM_DISABLE_FETCHER_TEST_BLOCK
-  GTMSESSION_ASSERT_DEBUG(_testBlock == nil && gGlobalTestBlock == nil, @"test blocks disabled");
-  _testBlock = nil;
+  GTMSESSION_ASSERT_DEBUG(self.testBlock == nil && gGlobalTestBlock == nil,
+                          @"test blocks disabled");
+  self.testBlock = nil;
 #else
-  if (!_testBlock) {
+  GTMSessionFetcherTestBlock testBlock = self.testBlock;
+  if (!testBlock) {
     if (gGlobalTestBlock) {
       // Note that the test block may pass nil for all of its response parameters,
       // indicating that the fetch should actually proceed. This is useful when the
       // global test block has been set, and the app is only testing a specific
       // fetcher.  The block simulation code will then resume the task.
-      _testBlock = gGlobalTestBlock;
+      testBlock = gGlobalTestBlock;
+      self.testBlock = testBlock;
     }
   }
-  _isUsingTestBlock = (_testBlock != nil);
+  _isUsingTestBlock = (testBlock != nil);
 #endif  // GTM_DISABLE_FETCHER_TEST_BLOCK
 
 #if GTM_BACKGROUND_TASK_FETCHING
@@ -1020,7 +1036,7 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
   // The service needs to know our task if it is serving as NSURLSession delegate.
   [_service fetcherDidBeginFetching:self];
 
-  if (_testBlock) {
+  if (self.testBlock) {
 #if !GTM_DISABLE_FETCHER_TEST_BLOCK
     [self simulateFetchForTestBlock];
 #endif
@@ -1087,8 +1103,9 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
   }  // !_configuration
   _configuration.HTTPCookieStorage = self.cookieStorage;
 
-  if (_configurationBlock) {
-    _configurationBlock(self, _configuration);
+  GTMSessionFetcherConfigurationBlock configurationBlock = self.configurationBlock;
+  if (configurationBlock) {
+    configurationBlock(self, _configuration);
   }
 
   id<NSURLSessionDelegate> delegate = sessionDelegate;
@@ -1188,11 +1205,13 @@ NSData *_Nullable GTMDataFromInputStream(NSInputStream *inputStream, NSError **o
   // This is invoked on the same thread as the beginFetch method was.
   //
   // Callbacks will all occur on the callback queue.
-  _testBlock(self, ^(NSURLResponse *response, NSData *responseData, NSError *error) {
+  GTMSessionFetcherTestBlock testBlock = self.testBlock;
+  if (!testBlock) return;
+  testBlock(self, ^(NSURLResponse *response, NSData *responseData, NSError *error) {
     // Callback from test block.
     if (response == nil && responseData == nil && error == nil) {
       // Assume the fetcher should execute rather than be tested.
-      self->_testBlock = nil;
+      self.testBlock = nil;
       self->_isUsingTestBlock = NO;
       [self->_sessionTask resume];
       return;
@@ -1282,15 +1301,15 @@ NSData *_Nullable GTMDataFromInputStream(NSInputStream *inputStream, NSError **o
     // Get copies of ivars we'll access in async invocations.  This simulation assumes
     // they won't change during fetcher execution.
     NSURL *destinationFileURL = _destinationFileURL;
-    GTMSessionFetcherWillRedirectBlock willRedirectBlock = _willRedirectBlock;
-    GTMSessionFetcherDidReceiveResponseBlock didReceiveResponseBlock = _didReceiveResponseBlock;
-    GTMSessionFetcherSendProgressBlock sendProgressBlock = _sendProgressBlock;
-    GTMSessionFetcherDownloadProgressBlock downloadProgressBlock = _downloadProgressBlock;
-    GTMSessionFetcherAccumulateDataBlock accumulateDataBlock = _accumulateDataBlock;
-    GTMSessionFetcherReceivedProgressBlock receivedProgressBlock = _receivedProgressBlock;
+    GTMSessionFetcherWillRedirectBlock willRedirectBlock = self.willRedirectBlock;
+    GTMSessionFetcherDidReceiveResponseBlock didReceiveResponseBlock = self.didReceiveResponseBlock;
+    GTMSessionFetcherSendProgressBlock sendProgressBlock = self.sendProgressBlock;
+    GTMSessionFetcherDownloadProgressBlock downloadProgressBlock = self.downloadProgressBlock;
+    GTMSessionFetcherAccumulateDataBlock accumulateDataBlock = self.accumulateDataBlock;
+    GTMSessionFetcherReceivedProgressBlock receivedProgressBlock = self.receivedProgressBlock;
     GTMSessionFetcherWillCacheURLResponseBlock willCacheURLResponseBlock =
-        _willCacheURLResponseBlock;
-    GTMSessionFetcherChallengeBlock challengeBlock = _challengeBlock;
+        self.willCacheURLResponseBlock;
+    GTMSessionFetcherChallengeBlock challengeBlock = self.challengeBlock;
 
     // Simulate receipt of redirection.
     if (willRedirectBlock) {
@@ -2320,6 +2339,7 @@ NSData *_Nullable GTMDataFromInputStream(NSInputStream *inputStream, NSError **o
 
   GTMSessionFetcherService *service;
   NSMutableURLRequest *requestForStopAuth;
+  void (^resumeBlock)(NSData *);
 
   // If the task or the retry timer is all that's retaining the fetcher,
   // we want to be sure this instance survives stopping at least long enough for
@@ -2357,15 +2377,15 @@ NSData *_Nullable GTMDataFromInputStream(NSInputStream *inputStream, NSError **o
       if ([oldTask state] != NSURLSessionTaskStateCompleted) {
         // For download tasks, when the fetch is stopped, we may provide resume data that can
         // be used to create a new session.
-        BOOL mayResume = (_resumeDataBlock &&
+        resumeBlock = self.resumeDataBlock;
+        BOOL mayResume = (resumeBlock &&
                           [oldTask respondsToSelector:@selector(cancelByProducingResumeData:)]);
         if (!mayResume) {
           [oldTask cancel];
           // A side effect of stopping the task is that URLSession:task:didCompleteWithError:
           // will be invoked asynchronously on the delegate queue.
         } else {
-          void (^resumeBlock)(NSData *) = _resumeDataBlock;
-          _resumeDataBlock = nil;
+          self.resumeDataBlock = nil;
 
           // Save callbackQueue since releaseCallbacks clears it.
           dispatch_queue_t callbackQueue = _callbackQueue;
@@ -2498,7 +2518,7 @@ NSData *_Nullable GTMDataFromInputStream(NSInputStream *inputStream, NSError **o
   while (1) {
     BOOL isTaskInProgress =
         (holdSelf->_sessionTask && [_sessionTask state] != NSURLSessionTaskStateCompleted);
-    BOOL needsToCallCompletion = (_completionHandler != nil);
+    BOOL needsToCallCompletion = (self.completionHandler != nil);
     BOOL isCallbackInProgress =
         (_callbackGroup &&
          dispatch_group_wait(_callbackGroup, dispatch_time(DISPATCH_TIME_NOW, delta)));
@@ -2662,7 +2682,7 @@ static _Nullable id<GTMUIApplicationProtocol> gSubstituteUIApp;
 
       if (hadPreviousData && (dispositionValue != NSURLSessionResponseCancel)) {
         // Tell the accumulate block to discard prior data.
-        GTMSessionFetcherAccumulateDataBlock accumulateBlock = self->_accumulateDataBlock;
+        GTMSessionFetcherAccumulateDataBlock accumulateBlock = self.accumulateDataBlock;
         if (accumulateBlock) {
           [self invokeOnCallbackQueueUnlessStopped:^{
             accumulateBlock(nil);
@@ -2677,7 +2697,7 @@ static _Nullable id<GTMUIApplicationProtocol> gSubstituteUIApp;
   @synchronized(self) {
     GTMSessionMonitorSynchronized(self);
 
-    receivedResponseBlock = _didReceiveResponseBlock;
+    receivedResponseBlock = self.didReceiveResponseBlock;
     if (receivedResponseBlock) {
       // We will ultimately need to call back to NSURLSession's handler with the disposition value
       // for this delegate method even if the user has stopped the fetcher.
@@ -3098,17 +3118,12 @@ static _Nullable id<GTMUIApplicationProtocol> gSubstituteUIApp;
   @synchronized(self) {
     GTMSessionMonitorSynchronized(self);
 
-    if (!_sendProgressBlock) {
+    if (!self.sendProgressBlock) {
       return;
     }
     // We won't hold on to send progress block; it's ok to not send it if the upload finishes.
     [self invokeOnCallbackQueueUnlessStopped:^{
-      GTMSessionFetcherSendProgressBlock progressBlock;
-      @synchronized(self) {
-        GTMSessionMonitorSynchronized(self);
-
-        progressBlock = self->_sendProgressBlock;
-      }
+      GTMSessionFetcherSendProgressBlock progressBlock = self.sendProgressBlock;
       if (progressBlock) {
         progressBlock(bytesSent, totalBytesSent, totalBytesExpectedToSend);
       }
@@ -3131,7 +3146,7 @@ static _Nullable id<GTMUIApplicationProtocol> gSubstituteUIApp;
   @synchronized(self) {
     GTMSessionMonitorSynchronized(self);
 
-    GTMSessionFetcherAccumulateDataBlock accumulateBlock = _accumulateDataBlock;
+    GTMSessionFetcherAccumulateDataBlock accumulateBlock = self.accumulateDataBlock;
     if (accumulateBlock) {
       // Let the client accumulate the data.
       _downloadedLength += bufferLength;
@@ -3155,14 +3170,14 @@ static _Nullable id<GTMUIApplicationProtocol> gSubstituteUIApp;
 
       // We won't hold on to receivedProgressBlock here; it's ok to not send
       // it if the transfer finishes.
-      if (_receivedProgressBlock) {
+      if (self.receivedProgressBlock) {
         [self invokeOnCallbackQueueUnlessStopped:^{
           GTMSessionFetcherReceivedProgressBlock progressBlock;
           int64_t downloadedLength;
           @synchronized(self) {
             GTMSessionMonitorSynchronized(self);
 
-            progressBlock = self->_receivedProgressBlock;
+            progressBlock = self.receivedProgressBlock;
             downloadedLength = self->_downloadedLength;
           }
           if (progressBlock) {
@@ -3186,7 +3201,7 @@ static _Nullable id<GTMUIApplicationProtocol> gSubstituteUIApp;
   @synchronized(self) {
     GTMSessionMonitorSynchronized(self);
 
-    callback = _willCacheURLResponseBlock;
+    callback = self.willCacheURLResponseBlock;
 
     if (callback) {
       [self invokeOnCallbackQueueAfterUserStopped:YES
@@ -3222,8 +3237,7 @@ static _Nullable id<GTMUIApplicationProtocol> gSubstituteUIApp;
       totalBytesExpectedToWrite = NSURLSessionTransferSizeUnknown;
     }
 
-    GTMSessionFetcherDownloadProgressBlock progressBlock;
-    progressBlock = self->_downloadProgressBlock;
+    GTMSessionFetcherDownloadProgressBlock progressBlock = self.downloadProgressBlock;
     if (progressBlock) {
       [self invokeOnCallbackQueueUnlessStopped:^{
         progressBlock(bytesWritten, totalBytesWritten, totalBytesExpectedToWrite);
@@ -3406,7 +3420,7 @@ static _Nullable id<GTMUIApplicationProtocol> gSubstituteUIApp;
     didFinishCollectingMetrics:(NSURLSessionTaskMetrics *)metrics {
   @synchronized(self) {
     GTMSessionMonitorSynchronized(self);
-    GTMSessionFetcherMetricsCollectionBlock metricsCollectionBlock = _metricsCollectionBlock;
+    GTMSessionFetcherMetricsCollectionBlock metricsCollectionBlock = self.metricsCollectionBlock;
     if (metricsCollectionBlock) {
       [self invokeOnCallbackQueueUnlessStopped:^{
         metricsCollectionBlock(metrics);
@@ -3461,6 +3475,7 @@ static _Nullable id<GTMUIApplicationProtocol> gSubstituteUIApp;
 
   BOOL shouldStopFetching = YES;
   NSData *downloadedData = nil;
+  void (^resumeBlock)(NSData *) = nil;
 #if !STRIP_GTM_FETCH_LOGGING
   BOOL shouldDeferLogging = NO;
 #endif
@@ -3527,8 +3542,8 @@ static _Nullable id<GTMUIApplicationProtocol> gSubstituteUIApp;
         } else {
           // If the error had resume data, and the client supplied a resume block, pass the
           // data to the client.
-          void (^resumeBlock)(NSData *) = _resumeDataBlock;
-          _resumeDataBlock = nil;
+          resumeBlock = self.resumeDataBlock;
+          self.resumeDataBlock = nil;
           if (resumeBlock) {
             NSData *resumeData = [error.userInfo objectForKey:NSURLSessionDownloadTaskResumeData];
             if (resumeData) {
@@ -3707,7 +3722,7 @@ static _Nullable id<GTMUIApplicationProtocol> gSubstituteUIApp;
                   ((error != statusError) && [self isRetryError:statusError]);
 
       // If the user has installed a retry callback, consult that.
-      GTMSessionFetcherRetryBlock retryBlock = _retryBlock;
+      GTMSessionFetcherRetryBlock retryBlock = self.retryBlock;
       if (retryBlock) {
         [self invokeOnCallbackQueueUnlessStopped:^{
           retryBlock(willRetry, error, response);
@@ -3991,6 +4006,11 @@ static NSMutableDictionary *gSystemCompletionHandlers = nil;
 
 #pragma mark Getters and Setters
 
+// Callback block properties that use synthesized atomic accessors (rather than custom
+// @synchronized(self) getters/setters) are synchronized by the Objective-C runtime property
+// lock and are cleared in -releaseCallbacks outside @synchronized(self) to avoid releasing
+// blocks while holding the lock. Always read and write these properties through self.<property>
+// rather than accessing their backing ivars directly.
 // clang-format off
 // Don't re-format the @synthesize blocks:
 @synthesize downloadResumeData = _downloadResumeData,
@@ -4048,6 +4068,26 @@ static NSMutableDictionary *gSystemCompletionHandlers = nil;
             skipBackgroundTask = _skipBackgroundTask;
 #endif
 // clang-format on
+
+- (nullable GTMSessionFetcherCompletionHandler)completionHandler {
+  @synchronized(self) {
+    GTMSessionMonitorSynchronized(self);
+
+    return _completionHandler;
+  }  // @synchronized(self)
+}
+
+- (void)setCompletionHandler:(nullable GTMSessionFetcherCompletionHandler)handler {
+  // Hold the previous block until after @synchronized(self) so it is released outside the lock.
+  __unused GTMSessionFetcherCompletionHandler NS_VALID_UNTIL_END_OF_SCOPE oldHandler;
+  @synchronized(self) {
+    GTMSessionMonitorSynchronized(self);
+
+    oldHandler = _completionHandler;
+    _completionHandler = [handler copy];
+  }  // @synchronized(self)
+  oldHandler = nil;
+}
 
 - (nullable NSURLRequest *)request {
   @synchronized(self) {
