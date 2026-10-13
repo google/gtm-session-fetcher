@@ -2224,16 +2224,11 @@ NSData *_Nullable GTMDataFromInputStream(NSInputStream *inputStream, NSError **o
 }
 
 - (void)releaseCallbacks {
-  // The clang -Wunused-but-set-variable warning doesn't (yet) skip variables annotated with
-  // objc_precise_lifetime.
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wunused-but-set-variable"
-  // Avoid releasing blocks in the sync section since objects dealloc'd by
-  // the blocks being released may call back into the fetcher or fetcher
-  // service.
-  dispatch_queue_t NS_VALID_UNTIL_END_OF_SCOPE holdCallbackQueue;
-  GTMSessionFetcherCompletionHandler NS_VALID_UNTIL_END_OF_SCOPE holdCompletionHandler;
-#pragma clang diagnostic pop
+  // Hold the queue and block until after @synchronized(self) so they are released outside the
+  // lock, since objects dealloc'd by the blocks being released may call back into the fetcher or
+  // fetcher service.
+  __unused dispatch_queue_t NS_VALID_UNTIL_END_OF_SCOPE holdCallbackQueue;
+  __unused GTMSessionFetcherCompletionHandler NS_VALID_UNTIL_END_OF_SCOPE holdCompletionHandler;
   @synchronized(self) {
     GTMSessionMonitorSynchronized(self);
 
