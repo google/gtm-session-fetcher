@@ -651,9 +651,10 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
     if (!isSecure) {
       BOOL allowRequest = NO;
       NSString *host = fetchRequestURL.host;
+      NSArray<NSString *> *allowedInsecureSchemes = self.allowedInsecureSchemes;
 
       // Check schemes first.  A file scheme request may be allowed here, or as a localhost request.
-      for (NSString *allowedScheme in _allowedInsecureSchemes) {
+      for (NSString *allowedScheme in allowedInsecureSchemes) {
         if (requestScheme != nil &&
             [requestScheme caseInsensitiveCompare:allowedScheme] == NSOrderedSame) {
           allowRequest = YES;
@@ -678,7 +679,7 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
           GTMSESSION_ASSERT_DEBUG(NO,
                                   @"Insecure fetch request has a scheme (%@)"
                                   @" not found in fetcher allowedInsecureSchemes (%@): %@",
-                                  requestScheme, _allowedInsecureSchemes ?: @" @[] ",
+                                  requestScheme, allowedInsecureSchemes ?: @" @[] ",
                                   fetchRequestURL);
         }
       }
@@ -699,12 +700,13 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
   }
 
   BOOL isRecreatingSession = (self.sessionIdentifier != nil) && (fetchRequest == nil);
+  GTMSessionFetcherService *service = self.service;
 
-  self.canShareSession = (_service != nil) && !isRecreatingSession && !self.usingBackgroundSession;
+  self.canShareSession = (service != nil) && !isRecreatingSession && !self.usingBackgroundSession;
 
   if (!self.session) {
     if (self.canShareSession) {
-      self.session = [_service
+      self.session = [service
           sessionWithCreationBlock:^NSURLSession *(id<NSURLSessionDelegate> sessionDelegate) {
             return [self createSessionWithDelegate:sessionDelegate
                                  sessionIdentifier:priorSessionIdentifier];
@@ -750,7 +752,7 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
   if (_servicePriority == NSIntegerMin) {
     mayDelay = NO;
   }
-  if (mayDelay && _service) {
+  if (mayDelay && service) {
     // Set the delayed state so there can't be a race between it getting queued in the
     // `fetcherShouldBeginFetching:` call and some other thread completing a different fetch and
     // thus starting this one. If we were trying to set the state based on the return result, there
@@ -759,7 +761,7 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
       return;
     }
 
-    BOOL shouldFetchNow = [_service fetcherShouldBeginFetching:self];
+    BOOL shouldFetchNow = [service fetcherShouldBeginFetching:self];
     if (!shouldFetchNow) {
       // The fetch is deferred, but will happen later.
       //
@@ -791,7 +793,7 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
   }
 
   if ([fetchRequest valueForHTTPHeaderField:@"User-Agent"] == nil) {
-    id<GTMUserAgentProvider> userAgentProvider = _userAgentProvider;
+    id<GTMUserAgentProvider> userAgentProvider = self.userAgentProvider;
     NSString *cachedUserAgent = userAgentProvider.cachedUserAgent;
     if (cachedUserAgent) {
       // The User-Agent is already cached in memory, so set it synchronously.
@@ -820,15 +822,16 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
   BOOL isEffectiveHTTPGet = (effectiveHTTPMethod == nil || [effectiveHTTPMethod isEqual:@"GET"]);
 
   BOOL needsUploadTask = (self.useUploadTask || self.bodyFileURL || self.bodyStreamProvider);
-  if (_bodyData || self.bodyStreamProvider || fetchRequest.HTTPBodyStream) {
+  NSData *bodyData = self.bodyData;
+  if (bodyData || self.bodyStreamProvider || fetchRequest.HTTPBodyStream) {
     if (isEffectiveHTTPGet) {
       fetchRequest.HTTPMethod = @"POST";
       isEffectiveHTTPGet = NO;
     }
 
-    if (_bodyData) {
+    if (bodyData) {
       if (!needsUploadTask) {
-        fetchRequest.HTTPBody = _bodyData;
+        fetchRequest.HTTPBody = bodyData;
       }
 #if !STRIP_GTM_FETCH_LOGGING
     } else if (fetchRequest.HTTPBodyStream) {
@@ -865,8 +868,8 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
     }
   }
 
-  if (mayDecorate && [_service respondsToSelector:@selector(decorators)]) {
-    NSArray<id<GTMFetcherDecoratorProtocol>> *decorators = _service.decorators;
+  if (mayDecorate && [service respondsToSelector:@selector(decorators)]) {
+    NSArray<id<GTMFetcherDecoratorProtocol>> *decorators = service.decorators;
     if (decorators.count) {
       // If this session is held by the fetcher service, clear the session now so that we don't
       // assume it's still valid after decoration completes.
@@ -924,13 +927,13 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
                                      @"Failed uploadTaskWithStreamedRequest for %@, %@", _session,
                                      fetchRequest);
     } else {
-      GTMSESSION_ASSERT_DEBUG_OR_LOG(_bodyData != nil, @"Upload task needs body data, %@",
+      GTMSESSION_ASSERT_DEBUG_OR_LOG(bodyData != nil, @"Upload task needs body data, %@",
                                      fetchRequest);
       newSessionTask = [_session uploadTaskWithRequest:fetchRequest
-                                              fromData:(NSData *_Nonnull)_bodyData];
+                                              fromData:(NSData *_Nonnull)bodyData];
       GTMSESSION_ASSERT_DEBUG_OR_LOG(
           newSessionTask, @"Failed uploadTaskWithRequest for %@, %@, body data %lu bytes", _session,
-          fetchRequest, (unsigned long)_bodyData.length);
+          fetchRequest, (unsigned long)bodyData.length);
     }
     needsDataAccumulator = YES;
   } else {
@@ -1143,7 +1146,7 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
                                    mayAuthorize:(BOOL)mayAuthorize
                                     mayDecorate:(BOOL)mayDecorate {
   GTMSESSION_LOG_DEBUG_VERBOSE(
-      @"GTMSessionFetcher fetching User-Agent from GTMUserAgentProvider %@...", _userAgentProvider);
+      @"GTMSessionFetcher fetching User-Agent from GTMUserAgentProvider %@...", userAgentProvider);
 
   if (![self startingState:kStartingStateCalculatingUA]) {
     return;
@@ -1252,9 +1255,9 @@ NSData *_Nullable GTMDataFromInputStream(NSInputStream *inputStream, NSError **o
       NSURL *bodyFileURL = self.bodyFileURL;
       if (bodyFileURL) {
         NSError *readError;
-        self->_bodyData = [NSData dataWithContentsOfURL:bodyFileURL
-                                                options:NSDataReadingMappedIfSafe
-                                                  error:&readError];
+        self.bodyData = [NSData dataWithContentsOfURL:bodyFileURL
+                                              options:NSDataReadingMappedIfSafe
+                                                error:&readError];
         error = readError;
       }
 
@@ -1265,7 +1268,7 @@ NSData *_Nullable GTMDataFromInputStream(NSInputStream *inputStream, NSError **o
       // delaying callbacks here at least to the next spin of the run loop.  That keeps
       // immediate, synchronous setting of callback blocks after beginFetch working in tests.
       dispatch_async(dispatch_get_main_queue(), ^{
-        [self simulateDataCallbacksForTestBlockWithBodyData:self->_bodyData
+        [self simulateDataCallbacksForTestBlockWithBodyData:self.bodyData
                                                    response:response
                                                responseData:responseData
                                                       error:error];
@@ -1912,7 +1915,7 @@ NSData *_Nullable GTMDataFromInputStream(NSInputStream *inputStream, NSError **o
                                         mayDecorate:YES
                              shouldReleaseCallbacks:YES];
 
-  [_service fetcherDidStop:self];
+  [self.service fetcherDidStop:self];
 
   self.authorizer = nil;
   @synchronized(self) {
@@ -2365,7 +2368,7 @@ NSData *_Nullable GTMDataFromInputStream(NSInputStream *inputStream, NSError **o
 
     _hasStoppedFetching = YES;
 
-    service = _service;
+    service = self.service;
     // Only will need to stop authorization if in an authorizing state.
     if (_startingState == kStartingStateAuthorizing) {
       requestForStopAuth = _request;
@@ -2805,10 +2808,11 @@ static _Nullable id<GTMUIApplicationProtocol> gSubstituteUIApp;
         return;
       }
 
-      NSURLCredential *credential = _credential;
+      NSURLCredential *credential = self.credential;
+      NSURLCredential *proxyCredential = self.proxyCredential;
 
-      if ([[challenge protectionSpace] isProxy] && _proxyCredential != nil) {
-        credential = _proxyCredential;
+      if ([[challenge protectionSpace] isProxy] && proxyCredential != nil) {
+        credential = proxyCredential;
       }
 
       if (credential) {
@@ -2950,7 +2954,7 @@ static _Nullable id<GTMUIApplicationProtocol> gSubstituteUIApp;
   if (callbackQueue) {
     dispatch_group_async(_callbackGroup, callbackQueue, ^{
       if (!afterStopped && !self->_stopFetchingTriggersCompletionHandler) {
-        NSDate *serviceStoppedAllDate = [self->_service stoppedAllFetchersDate];
+        NSDate *serviceStoppedAllDate = [self.service stoppedAllFetchersDate];
 
         @synchronized(self) {
           GTMSessionMonitorSynchronized(self);
@@ -2981,8 +2985,9 @@ static _Nullable id<GTMUIApplicationProtocol> gSubstituteUIApp;
                                               error:(nullable NSError *)error
                                         mayDecorate:(BOOL)mayDecorate
                              shouldReleaseCallbacks:(BOOL)shouldReleaseCallbacks {
-  if (mayDecorate && [_service respondsToSelector:@selector(decorators)]) {
-    NSArray<id<GTMFetcherDecoratorProtocol>> *decorators = _service.decorators;
+  GTMSessionFetcherService *service = self.service;
+  if (mayDecorate && [service respondsToSelector:@selector(decorators)]) {
+    NSArray<id<GTMFetcherDecoratorProtocol>> *decorators = service.decorators;
     if (decorators.count) {
       [self applyDecoratorsAtRequestDidFinish:decorators
                                      withData:data
@@ -4170,8 +4175,9 @@ static NSMutableDictionary *gSystemCompletionHandlers = nil;
     GTMSessionMonitorSynchronized(self);
 
     if (_bodyLength == NSURLSessionTransferSizeUnknown) {
-      if (_bodyData) {
-        _bodyLength = (int64_t)_bodyData.length;
+      NSData *bodyData = self.bodyData;
+      if (bodyData) {
+        _bodyLength = (int64_t)bodyData.length;
       } else if (_bodyFileURL) {
         NSNumber *fileSizeNum = nil;
         NSError *fileSizeError = nil;
