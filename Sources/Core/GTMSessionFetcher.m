@@ -175,6 +175,10 @@ static NSDictionary *_Nullable GTMErrorUserInfoForData(NSData *_Nullable data,
 
 static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
 
+#define GTM_ATOMIC_ONLY_IVAR \
+  __attribute__((            \
+      unavailable("Use the property accessor instead; direct ivar access bypasses the atomic lock")))
+
 @implementation GTMSessionFetcher {
   NSMutableURLRequest *_request;  // after beginFetch, changed only in delegate callbacks
   BOOL _useUploadTask;            // immutable after beginFetch
@@ -184,8 +188,9 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
   BOOL _shouldInvalidateSession;  // immutable after beginFetch
   NSURLSession *_sessionNeedingInvalidation;
   NSURLSessionConfiguration *_configuration;
+  GTMSessionFetcherConfigurationBlock _configurationBlock GTM_ATOMIC_ONLY_IVAR;
   NSURLSessionTask *_sessionTask;
-  NSString *_taskDescription;
+  NSString *_taskDescription GTM_ATOMIC_ONLY_IVAR;
   float _taskPriority;
   NSURLResponse *_response;
   NSString *_sessionIdentifier;
@@ -201,9 +206,10 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
   NSData *_Nullable _downloadTaskErrorData;  // Data for when download task fails
   NSURL *_destinationFileURL;
   int64_t _downloadedLength;
-  NSURLCredential *_credential;       // username & password
-  NSURLCredential *_proxyCredential;  // credential supplied to proxy servers
-  BOOL _isStopNotificationNeeded;     // set when start notification has been sent
+  NSURLCredential *_credential GTM_ATOMIC_ONLY_IVAR;       // username & password
+  NSURLCredential *_proxyCredential GTM_ATOMIC_ONLY_IVAR;  // credential supplied to proxy servers
+  NSData *_bodyData GTM_ATOMIC_ONLY_IVAR;
+  BOOL _isStopNotificationNeeded;  // set when start notification has been sent
   BOOL _isUsingTestBlock;  // set when a test block was provided (remains set when the block is
                            // released)
   id _userData;            // retained, if set by caller
@@ -218,11 +224,29 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
 #pragma clang diagnostic pop
 
   // The service object that created and monitors this fetcher, if any.
-  GTMSessionFetcherService *_service;  // immutable; set by the fetcher service upon creation
-  NSString *_serviceHost;
+  GTMSessionFetcherService *_service
+      GTM_ATOMIC_ONLY_IVAR;  // immutable; set by the fetcher service upon creation
+  NSString *_serviceHost GTM_ATOMIC_ONLY_IVAR;
   NSInteger _servicePriority;  // immutable after beginFetch
   BOOL _hasStoppedFetching;    // counterpart to _initialBeginFetchDate
   BOOL _userStoppedFetching;
+
+  GTMSessionFetcherAccumulateDataBlock _accumulateDataBlock GTM_ATOMIC_ONLY_IVAR;
+  GTMSessionFetcherReceivedProgressBlock _receivedProgressBlock GTM_ATOMIC_ONLY_IVAR;
+  GTMSessionFetcherDownloadProgressBlock _downloadProgressBlock GTM_ATOMIC_ONLY_IVAR;
+  void (^_resumeDataBlock)(NSData *) GTM_ATOMIC_ONLY_IVAR;
+  GTMSessionFetcherDidReceiveResponseBlock _didReceiveResponseBlock GTM_ATOMIC_ONLY_IVAR;
+  GTMSessionFetcherChallengeBlock _challengeBlock GTM_ATOMIC_ONLY_IVAR;
+  GTMSessionFetcherWillRedirectBlock _willRedirectBlock GTM_ATOMIC_ONLY_IVAR;
+  GTMSessionFetcherSendProgressBlock _sendProgressBlock GTM_ATOMIC_ONLY_IVAR;
+  GTMSessionFetcherWillCacheURLResponseBlock _willCacheURLResponseBlock GTM_ATOMIC_ONLY_IVAR;
+  GTMSessionFetcherRetryBlock _retryBlock GTM_ATOMIC_ONLY_IVAR;
+  GTMSessionFetcherMetricsCollectionBlock _metricsCollectionBlock GTM_ATOMIC_ONLY_IVAR;
+
+  NSArray<NSString *> *_allowedInsecureSchemes GTM_ATOMIC_ONLY_IVAR;
+  BOOL _allowLocalhostRequest GTM_ATOMIC_ONLY_IVAR;
+  BOOL _allowInvalidServerCertificates GTM_ATOMIC_ONLY_IVAR;
+  NSHTTPCookieStorage *_cookieStorage GTM_ATOMIC_ONLY_IVAR;
 
   BOOL _isRetryEnabled;  // user wants auto-retry
   NSTimer *_retryTimer;
@@ -239,15 +263,22 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
   GTMSessionFetcherStartingState _startingState;
   NSUInteger _pendingNotifications;
 
-  NSString *_comment;  // comment for log
-  NSString *_log;
+  GTMSessionFetcherTestBlock _testBlock GTM_ATOMIC_ONLY_IVAR;
+  NSUInteger _testBlockAccumulateDataChunkCount GTM_ATOMIC_ONLY_IVAR;
+  id<GTMUserAgentProvider> _userAgentProvider GTM_ATOMIC_ONLY_IVAR;
+
+  NSString *_comment GTM_ATOMIC_ONLY_IVAR;  // comment for log
+  NSString *_log GTM_ATOMIC_ONLY_IVAR;
 #if !STRIP_GTM_FETCH_LOGGING
   NSMutableData *_loggedStreamData;
-  NSURL *_redirectedFromURL;
-  NSString *_logRequestBody;
-  NSString *_logResponseBody;
+  NSURL *_redirectedFromURL GTM_ATOMIC_ONLY_IVAR;
+  NSString *_logRequestBody GTM_ATOMIC_ONLY_IVAR;
+  NSString *_logResponseBody GTM_ATOMIC_ONLY_IVAR;
   BOOL _hasLoggedError;
   BOOL _deferResponseBodyLogging;
+#endif
+#if GTM_BACKGROUND_TASK_FETCHING
+  BOOL _skipBackgroundTask GTM_ATOMIC_ONLY_IVAR;
 #endif
 }
 
@@ -388,12 +419,12 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
 
     _taskPriority = -1.0f;  // Valid values if set are 0.0...1.0.
 
-    _testBlockAccumulateDataChunkCount = 1;
+    self.testBlockAccumulateDataChunkCount = 1;
 
 #if !STRIP_GTM_FETCH_LOGGING
     // Encourage developers to set the comment property or use
     // setCommentWithFormat: by providing a default string.
-    _comment = @"(No fetcher comment set)";
+    self.comment = @"(No fetcher comment set)";
 #endif
   }
   return self;
@@ -954,8 +985,9 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
   if (needsDataAccumulator && self.accumulateDataBlock == nil) {
     self.downloadedData = [NSMutableData data];
   }
-  if (_taskDescription) {
-    newSessionTask.taskDescription = _taskDescription;
+  NSString *taskDescription = self.taskDescription;
+  if (taskDescription) {
+    newSessionTask.taskDescription = taskDescription;
   }
   if (_taskPriority >= 0) {
     newSessionTask.priority = _taskPriority;
@@ -1041,7 +1073,7 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
   [self postNotificationOnMainThreadWithName:kGTMSessionFetcherStartedNotification userInfo:nil];
 
   // The service needs to know our task if it is serving as NSURLSession delegate.
-  [_service fetcherDidBeginFetching:self];
+  [service fetcherDidBeginFetching:self];
 
   if (self.testBlock) {
 #if !GTM_DISABLE_FETCHER_TEST_BLOCK
@@ -2797,7 +2829,7 @@ static _Nullable id<GTMUIApplicationProtocol> gSubstituteUIApp;
               handler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
             }
           };
-          if (_allowInvalidServerCertificates) {
+          if (self.allowInvalidServerCertificates) {
             callback(serverTrust, YES);
           } else {
             [[self class] evaluateServerTrust:serverTrust
@@ -5124,7 +5156,9 @@ NSString *GTMFetcherSystemVersionString(void) {
 
 @end
 
-@implementation GTMStandardUserAgentProvider
+@implementation GTMStandardUserAgentProvider {
+  NSString *_cachedUserAgent GTM_ATOMIC_ONLY_IVAR;
+}
 
 @synthesize cachedUserAgent = _cachedUserAgent;
 

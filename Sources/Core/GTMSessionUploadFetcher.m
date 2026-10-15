@@ -115,8 +115,13 @@ NSString *const kGTMSessionFetcherUploadInitialBackoffStartedNotification =
 
 @end
 
+#define GTM_ATOMIC_ONLY_IVAR \
+  __attribute__((            \
+      unavailable("Use the property accessor instead; direct ivar access bypasses the atomic lock")))
+
 @implementation GTMSessionUploadFetcher {
   GTMSessionFetcher *_chunkFetcher;
+  NSURLRequest *_lastChunkRequest GTM_ATOMIC_ONLY_IVAR;
 
   // We'll call through to the delegate's completion handler.
   GTMSessionFetcherCompletionHandler _delegateCompletionHandler;
@@ -138,14 +143,14 @@ NSString *const kGTMSessionFetcherUploadInitialBackoffStartedNotification =
   int64_t _uploadFileLength;
   NSString *_uploadMIMEType;
   int64_t _chunkSize;
-  int64_t _uploadGranularity;
+  int64_t _uploadGranularity GTM_ATOMIC_ONLY_IVAR;
   double _uploadRetryFactor;
   NSTimeInterval _nextUploadRetryInterval;
   NSTimeInterval _maxUploadRetryInterval;
   NSTimeInterval _minUploadRetryInterval;
   BOOL _isPaused;
   BOOL _isRestartedUpload;
-  BOOL _shouldInitiateOffsetQuery;
+  BOOL _shouldInitiateOffsetQuery GTM_ATOMIC_ONLY_IVAR;
 
   NSTimer *_uploadRetryTimer;
   // Tied to useBackgroundSession property, since this property is applicable to chunk fetchers.
@@ -160,7 +165,7 @@ NSString *const kGTMSessionFetcherUploadInitialBackoffStartedNotification =
   // For waiting, we need to know the fetcher in flight, if any, and if subdata generation
   // is in progress.
   GTMSessionFetcher *_fetcherInFlight;
-  BOOL _isSubdataGenerating;
+  BOOL _subdataGenerating GTM_ATOMIC_ONLY_IVAR;
   BOOL _isCancelInFlight;
 
   GTMSessionUploadFetcherCancellationHandler _cancellationHandler;
