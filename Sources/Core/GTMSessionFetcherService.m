@@ -82,6 +82,10 @@ static id<GTMUserAgentProvider> SharedStandardUserAgentProvider(void) {
 
 @end
 
+#define GTM_ATOMIC_ONLY_IVAR \
+  __attribute__((            \
+      unavailable("Use the property accessor instead; direct ivar access bypasses the atomic lock")))
+
 @implementation GTMSessionFetcherService {
   NSMutableDictionary *_delayedFetchersByHost;
   NSMutableDictionary *_runningFetchersByHost;
@@ -96,12 +100,31 @@ static id<GTMUserAgentProvider> SharedStandardUserAgentProvider(void) {
   BOOL _callbackQueueIsConcurrent;
   dispatch_queue_t _callbackQueue;
   NSOperationQueue *_delegateQueue;
-  NSHTTPCookieStorage *_cookieStorage;
+  NSURLSessionConfiguration *_configuration GTM_ATOMIC_ONLY_IVAR;
+  GTMSessionFetcherConfigurationBlock _configurationBlock GTM_ATOMIC_ONLY_IVAR;
+  NSHTTPCookieStorage *_cookieStorage GTM_ATOMIC_ONLY_IVAR;
+  GTMSessionFetcherChallengeBlock _challengeBlock GTM_ATOMIC_ONLY_IVAR;
   id<GTMUserAgentProvider> _userAgentProvider;
   NSTimeInterval _timeout;
 
-  NSURLCredential *_credential;       // Username & password.
-  NSURLCredential *_proxyCredential;  // Credential supplied to proxy servers.
+  NSURLCredential *_credential GTM_ATOMIC_ONLY_IVAR;       // Username & password.
+  NSURLCredential *_proxyCredential GTM_ATOMIC_ONLY_IVAR;  // Credential supplied to proxy servers.
+
+  NSArray<NSString *> *_allowedInsecureSchemes GTM_ATOMIC_ONLY_IVAR;
+  BOOL _allowLocalhostRequest GTM_ATOMIC_ONLY_IVAR;
+  BOOL _allowInvalidServerCertificates GTM_ATOMIC_ONLY_IVAR;
+
+  BOOL _retryEnabled GTM_ATOMIC_ONLY_IVAR;
+  GTMSessionFetcherRetryBlock _retryBlock GTM_ATOMIC_ONLY_IVAR;
+  NSTimeInterval _maxRetryInterval GTM_ATOMIC_ONLY_IVAR;
+  NSTimeInterval _minRetryInterval GTM_ATOMIC_ONLY_IVAR;
+  GTMSessionFetcherMetricsCollectionBlock _metricsCollectionBlock GTM_ATOMIC_ONLY_IVAR;
+  NSDictionary<NSString *, id> *_properties GTM_ATOMIC_ONLY_IVAR;
+  GTMSessionFetcherTestBlock _testBlock GTM_ATOMIC_ONLY_IVAR;
+  BOOL _stopFetchingTriggersCompletionHandler GTM_ATOMIC_ONLY_IVAR;
+#if GTM_BACKGROUND_TASK_FETCHING
+  BOOL _skipBackgroundTask GTM_ATOMIC_ONLY_IVAR;
+#endif
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated"
