@@ -124,6 +124,9 @@ typedef NS_ENUM(NSUInteger, GTMSessionFetcherStartingState) {
 
 @property(atomic, readwrite, getter=isUsingBackgroundSession) BOOL usingBackgroundSession;
 
++ (BOOL)isSameOriginWithOriginalURL:(nullable NSURL *)originalURL
+                        redirectURL:(nullable NSURL *)redirectURL;
+
 @end
 
 #if !GTMSESSION_BUILD_COMBINED_SOURCES
@@ -155,6 +158,90 @@ static BOOL IsLocalhost(NSString *_Nullable host) {
   if (host == nil) return NO;
   return ([host caseInsensitiveCompare:@"localhost"] == NSOrderedSame || [host isEqual:@"::1"] ||
           [host isEqual:@"127.0.0.1"]);
+}
+
+static BOOL IsHostInTrustedDomains(NSString *_Nullable host,
+                                   NSArray<NSString *> *_Nullable trustedDomains) {
+  if (host.length == 0 || trustedDomains.count == 0) {
+    return NO;
+  }
+  NSString *lowercaseHost = host.lowercaseString;
+  for (NSString *domain in trustedDomains) {
+    if (domain.length == 0) {
+      continue;
+    }
+    NSString *lowercaseDomain = domain.lowercaseString;
+    NSString *domainWithoutDot = [lowercaseDomain hasPrefix:@"."]
+                                     ? [lowercaseDomain substringFromIndex:1]
+                                     : lowercaseDomain;
+    if (domainWithoutDot.length == 0) {
+      continue;
+    }
+    if ([lowercaseHost isEqualToString:domainWithoutDot]) {
+      return YES;
+    }
+    NSString *dotDomain = [@"." stringByAppendingString:domainWithoutDot];
+    if ([lowercaseHost hasSuffix:dotDomain]) {
+      return YES;
+    }
+  }
+  return NO;
+}
+
+// Returns YES if `headerName` (compared case-insensitively) is treated as a sensitive credential
+// when following a redirect.
+//
+// Per RFC 9110 Section 15.4 (Redirection 3xx, https://www.rfc-editor.org/rfc/rfc9110#section-15.4),
+// RFC 7235 Section 2.2 (https://www.rfc-editor.org/rfc/rfc7235#section-2.2), and RFC 8473 Section
+// 5.3 (Token Binding over HTTP, https://www.rfc-editor.org/rfc/rfc8473#section-5.3), user agents
+// must not forward sensitive credentials (such as Authorization, Proxy-Authorization, Cookie, and
+// Sec-Token-Binding headers) when redirecting to a different origin to prevent credential leakage.
+static BOOL IsSensitiveRedirectHeader(NSString *headerName) {
+  static NSSet<NSString *> *sensitiveHeaders;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    sensitiveHeaders =
+        [NSSet setWithObjects:@"authorization", @"proxy-authorization", @"cookie", @"cookie2",
+                              @"sec-token-binding", @"sec-provided-token-binding-id",
+                              @"sec-referred-token-binding-id", nil];
+  });
+  NSString *lowercaseName = headerName.lowercaseString;
+  return [sensitiveHeaders containsObject:lowercaseName] || [lowercaseName hasSuffix:@"-key"] ||
+         [lowercaseName hasSuffix:@"-authuser"] || [lowercaseName hasSuffix:@"-token"];
+}
+
+// Returns YES if credentials sent to `originalURL` may be forwarded to `redirectURL`. That is the
+// case when `redirectURL` has the same origin (scheme, host and port, allowing an upgrade from http
+// to https), or when `redirectURL` is https and its host is in `trustedDomains`.
+static BOOL ShouldPreserveCredentialsOnRedirect(NSURL *_Nullable originalURL,
+                                                NSURL *_Nullable redirectURL,
+                                                NSArray<NSString *> *_Nullable trustedDomains) {
+  if ([GTMSessionFetcher isSameOriginWithOriginalURL:originalURL redirectURL:redirectURL]) {
+    return YES;
+  }
+  NSString *redirectScheme = redirectURL.scheme;
+  NSString *redirectHost = redirectURL.host;
+  return redirectScheme != nil && IsHttps(redirectScheme) && redirectHost.length > 0 &&
+         IsHostInTrustedDomains(redirectHost, trustedDomains);
+}
+
+// Applies the headers NSURLSession proposed in `redirectRequest` to `newRequest` and then strips
+// any sensitive headers if `newRequest` should not receive the credentials sent to `originalURL`.
+// Stripping after merging ensures headers NSURLSession carried over can't reintroduce credentials.
+static void ApplyRedirectHeaders(NSMutableURLRequest *newRequest, NSURL *_Nullable originalURL,
+                                 NSURLRequest *redirectRequest,
+                                 NSArray<NSString *> *_Nullable trustedDomains) {
+  NSDictionary<NSString *, NSString *> *redirectHeaders = redirectRequest.allHTTPHeaderFields;
+  for (NSString *key in redirectHeaders) {
+    [newRequest setValue:redirectHeaders[key] forHTTPHeaderField:key];
+  }
+  if (!ShouldPreserveCredentialsOnRedirect(originalURL, newRequest.URL, trustedDomains)) {
+    for (NSString *key in [newRequest.allHTTPHeaderFields allKeys]) {
+      if (IsSensitiveRedirectHeader(key)) {
+        [newRequest setValue:nil forHTTPHeaderField:key];
+      }
+    }
+  }
 }
 
 static NSDictionary *_Nullable GTMErrorUserInfoForData(NSData *_Nullable data,
@@ -246,6 +333,7 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
   NSArray<NSString *> *_allowedInsecureSchemes GTM_ATOMIC_ONLY_IVAR;
   BOOL _allowLocalhostRequest GTM_ATOMIC_ONLY_IVAR;
   BOOL _allowInvalidServerCertificates GTM_ATOMIC_ONLY_IVAR;
+  NSArray<NSString *> *_trustedRedirectHostDomains GTM_ATOMIC_ONLY_IVAR;
   NSHTTPCookieStorage *_cookieStorage GTM_ATOMIC_ONLY_IVAR;
 
   BOOL _isRetryEnabled;  // user wants auto-retry
@@ -2669,12 +2757,8 @@ static _Nullable id<GTMUIApplicationProtocol> gSubstituteUIApp;
     [newRequest setURL:[GTMSessionFetcher redirectURLWithOriginalRequestURL:originalRequest.URL
                                                          redirectRequestURL:redirectRequest.URL]];
 
-    // Any headers in the redirect override headers in the original.
-    NSDictionary *redirectHeaders = redirectRequest.allHTTPHeaderFields;
-    for (NSString *key in redirectHeaders) {
-      NSString *value = [redirectHeaders objectForKey:key];
-      [newRequest setValue:value forHTTPHeaderField:key];
-    }
+    ApplyRedirectHeaders(newRequest, originalRequest.URL, redirectRequest,
+                         self.trustedRedirectHostDomains);
 
     redirectRequest = newRequest;
 
@@ -3375,6 +3459,54 @@ static _Nullable id<GTMUIApplicationProtocol> gSubstituteUIApp;
   }  // @synchronized(self)
 }
 
+// Return whether redirect URL has the same origin as the original URL (or is a secure HTTPS upgrade
+// on the same host and default/matching port).
+//
+// Per RFC 9110 Section 15.4 (Redirection 3xx, https://www.rfc-editor.org/rfc/rfc9110#section-15.4),
+// sensitive credentials such as Authorization headers must be stripped when redirecting across
+// different origins / hosts.
+//
+// Note: `trustedRedirectHostDomains` is intentionally not taken into account here. This check is
+// used for background session 403 recovery, which commonly occurs after the process has exited and
+// been reconnected on launch. In that scenario, any custom `trustedRedirectHostDomains` configured
+// on the original fetcher or service are not preserved, so restricting recovery strictly to
+// same-origin avoids restoring credentials inappropriately.
++ (BOOL)isSameOriginWithOriginalURL:(nullable NSURL *)originalURL
+                        redirectURL:(nullable NSURL *)redirectURL {
+  NSString *originalHost = originalURL.host;
+  NSString *redirectHost = redirectURL.host;
+  if (originalHost.length == 0 || redirectHost.length == 0 ||
+      [originalHost caseInsensitiveCompare:redirectHost] != NSOrderedSame) {
+    return NO;
+  }
+
+  NSString *originalScheme = originalURL.scheme;
+  NSString *redirectScheme = redirectURL.scheme;
+  if (originalScheme.length == 0 || redirectScheme.length == 0) return NO;
+
+  BOOL sameScheme = ([originalScheme caseInsensitiveCompare:redirectScheme] == NSOrderedSame);
+  BOOL isHTTPSUpgrade = IsHttp(originalScheme) && IsHttps(redirectScheme);
+  if (!sameScheme && !isHTTPSUpgrade) {
+    return NO;
+  }
+
+  NSInteger originalPort =
+      originalURL.port ? originalURL.port.integerValue
+                       : (IsHttps(originalScheme) ? 443 : (IsHttp(originalScheme) ? 80 : 0));
+  NSInteger redirectPort =
+      redirectURL.port ? redirectURL.port.integerValue
+                       : (IsHttps(redirectScheme) ? 443 : (IsHttp(redirectScheme) ? 80 : 0));
+
+  if (isHTTPSUpgrade) {
+    BOOL matchingExplicitPort = (originalURL.port != nil && redirectURL.port != nil &&
+                                 originalURL.port.integerValue == redirectURL.port.integerValue);
+    BOOL defaultPorts = (originalPort == 80 && redirectPort == 443);
+    return matchingExplicitPort || defaultPorts;
+  }
+
+  return originalPort == redirectPort;
+}
+
 /* Sent as the last message related to a specific task.  Error may be
  * nil, which implies that no error occurred and this task is complete.
  */
@@ -3430,11 +3562,12 @@ static _Nullable id<GTMUIApplicationProtocol> gSubstituteUIApp;
   // For background redirects, no delegate method is called, so we cannot restore a stripped
   // Authorization header, so if a 403 ("Forbidden") was generated due to a missing OAuth 2 header,
   // set the current request's URL to the redirected URL, so we in effect restore the Authorization
-  // header.
+  // header, but only if the redirect URL has the same origin.
   if ((status == 403) && self.usingBackgroundSession) {
     NSURL *redirectURL = self.response.URL;
     NSURLRequest *request = self.request;
-    if (![request.URL isEqual:redirectURL]) {
+    if (![request.URL isEqual:redirectURL] &&
+        [[self class] isSameOriginWithOriginalURL:request.URL redirectURL:redirectURL]) {
       NSString *authorizationHeader = [request.allHTTPHeaderFields objectForKey:@"Authorization"];
       if (authorizationHeader != nil) {
         NSMutableURLRequest *mutableRequest = [request mutableCopy];
@@ -4098,6 +4231,7 @@ static NSMutableDictionary *gSystemCompletionHandlers = nil;
             allowedInsecureSchemes = _allowedInsecureSchemes,
             allowLocalhostRequest = _allowLocalhostRequest,
             allowInvalidServerCertificates = _allowInvalidServerCertificates,
+            trustedRedirectHostDomains = _trustedRedirectHostDomains,
             cookieStorage = _cookieStorage,
             callbackQueue = _callbackQueue,
             initialBeginFetchDate = _initialBeginFetchDate,

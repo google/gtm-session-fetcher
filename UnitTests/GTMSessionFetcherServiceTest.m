@@ -1061,6 +1061,20 @@ static bool IsCurrentProcessBeingDebugged(void) {
   XCTAssertEqualObjects(userAgent, kUserAgentValue);
 }
 
+- (void)testTrustedRedirectHostDomainsFromFetcherService {
+  GTMSessionFetcherService *service = [[GTMSessionFetcherService alloc] init];
+  NSURL *validFileURL = [NSURL URLWithString:@"http://example.com/test"];
+  XCTAssertNil(service.trustedRedirectHostDomains);
+  XCTAssertNil([service fetcherWithURL:validFileURL].trustedRedirectHostDomains);
+
+  service.trustedRedirectHostDomains = @[ @"example.com", @"other.example.org" ];
+
+  GTMSessionFetcher *fetcher = [service fetcherWithURL:validFileURL];
+
+  XCTAssertEqualObjects(fetcher.trustedRedirectHostDomains,
+                        (@[ @"example.com", @"other.example.org" ]));
+}
+
 // Test to ensure that setting the service's default user-agent to nil, causes the service to use
 // the user-agent in the configuration.
 - (void)testUserAgentFromSessionConfiguration {

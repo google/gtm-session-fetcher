@@ -940,6 +940,22 @@ __deprecated_msg("implement GTMSessionFetcherAuthorizer instead")
 // temporarily for development against a test server with an invalid cert.
 @property(atomic, assign) BOOL allowInvalidServerCertificates;
 
+// A list of trusted redirect host domain names (e.g. @[ @"example.com" ]) for which sensitive HTTP
+// headers will NOT be stripped when redirecting to an https URL on a host matching or ending with
+// one of these domains (e.g. @"sub.example.com"). Defaults to nil.
+//
+// Sensitive headers are Authorization, Proxy-Authorization, Cookie, Cookie2, the Sec-Token-Binding
+// headers, and any header whose name ends in "-Key", "-AuthUser" or "-Token" (all compared
+// case-insensitively). Sensitive headers are only forwarded if the redirect stays on the same
+// origin (scheme, host and port, allowing an upgrade from http to https), or goes to an https URL
+// on a host in `trustedRedirectHostDomains` (redirects to plain http URLs on trusted domains still
+// have sensitive headers stripped). This check is applied after the headers NSURLSession proposes
+// for the redirect are merged in.
+//
+// If more control is needed, use the `willRedirectBlock` property to have direct access to the
+// request during redirection.
+@property(atomic, copy, nullable) NSArray<NSString *> *trustedRedirectHostDomains;
+
 // Cookie storage object for this fetcher. If nil, the fetcher will use a static cookie
 // storage instance shared among fetchers. If this fetcher was created by a fetcher service
 // object, it will be set to use the service object's cookie storage. See Cookies section above for
@@ -1019,6 +1035,10 @@ __deprecated_msg("implement GTMSessionFetcherAuthorizer instead")
 
 // The delegate's optional willRedirect block may be used to inspect or alter
 // the redirection.
+//
+// The request passed to the block has already had sensitive headers removed as described for
+// `trustedRedirectHostDomains`. The request the block passes back is used as is, so if the block
+// changes the destination it is responsible for removing any headers that should not be sent there.
 //
 // This is called on the callback queue.
 @property(atomic, copy, nullable) GTMSessionFetcherWillRedirectBlock willRedirectBlock;

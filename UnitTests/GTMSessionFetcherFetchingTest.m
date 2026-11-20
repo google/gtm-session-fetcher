@@ -54,6 +54,8 @@ NSString *const kGTMGettysburgFileName = @"gettysburgaddress.txt";
 @interface GTMSessionFetcher (ExposedForTesting)
 + (nullable NSURL *)redirectURLWithOriginalRequestURL:(nullable NSURL *)originalRequestURL
                                    redirectRequestURL:(nullable NSURL *)redirectRequestURL;
++ (BOOL)isSameOriginWithOriginalURL:(nullable NSURL *)originalURL
+                        redirectURL:(nullable NSURL *)redirectURL;
 - (NSString *)createSessionIdentifierWithMetadata:(NSDictionary *)metadata;
 - (BOOL)userStoppedFetching;
 @end
@@ -1488,6 +1490,484 @@ NSString *const kGTMGettysburgFileName = @"gettysburgaddress.txt";
 - (void)testCancelRedirectFetch_WithoutFetcherService {
   _fetcherService = nil;
   [self testCancelRedirectFetch];
+}
+
+- (void)testRedirectFetch_StripsSensitiveHeadersOnCrossOriginRedirect {
+  if (!_isServerRunning) return;
+
+  CREATE_START_STOP_NOTIFICATION_EXPECTATIONS(1, 1);
+
+  FetcherNotificationsCounter *fnctr = [[FetcherNotificationsCounter alloc] init];
+  [_testServer setRedirectURL:[NSURL URLWithString:@"http://example.com/"]];
+
+  if (![_testServer isRedirectEnabled]) {
+    XCTFail(@"RedirectServer failed to start");
+    return;
+  }
+
+  NSString *localURLString = [self localURLStringToTestFileName:kGTMGettysburgFileName];
+
+  GTMSessionFetcher *fetcher = [self fetcherWithURLString:localURLString];
+  // Verify that the redirect request had sensitive headers stripped because the redirect target is
+  // on a different host. This is a very limited subset of what you will see in the
+  // source for redirect, this is all we want to rely on NSURLSession always stripping.
+  [fetcher setRequestValue:@"Bearer test_token" forHTTPHeaderField:@"Authorization"];
+  [fetcher setRequestValue:@"Proxy-Bearer test_token" forHTTPHeaderField:@"Proxy-Authorization"];
+  // Non-sensitive headers that should NOT be stripped across redirects.
+  [fetcher setRequestValue:@"CustomAppValue" forHTTPHeaderField:@"X-Custom-App-Header"];
+  [fetcher setRequestValue:@"en-US,en;q=0.9" forHTTPHeaderField:@"Accept-Language"];
+  [fetcher setRequestValue:@"v1.2.3" forHTTPHeaderField:@"X-Client-Version"];
+
+  XCTestExpectation *redirectExpectation = [self expectationWithDescription:@"redirect called"];
+  fetcher.willRedirectBlock = ^(NSHTTPURLResponse *redirectResponse, NSURLRequest *redirectRequest,
+                                GTMSessionFetcherWillRedirectResponse response) {
+    XCTAssertNil([redirectRequest.allHTTPHeaderFields objectForKey:@"Authorization"]);
+    XCTAssertNil([redirectRequest.allHTTPHeaderFields objectForKey:@"Proxy-Authorization"]);
+    XCTAssertEqualObjects([redirectRequest.allHTTPHeaderFields objectForKey:@"X-Custom-App-Header"],
+                          @"CustomAppValue");
+    XCTAssertEqualObjects([redirectRequest.allHTTPHeaderFields objectForKey:@"Accept-Language"],
+                          @"en-US,en;q=0.9");
+    XCTAssertEqualObjects([redirectRequest.allHTTPHeaderFields objectForKey:@"X-Client-Version"],
+                          @"v1.2.3");
+    // Cancel the redirect, don't really want to reach the external site.
+    response(nil);
+    [redirectExpectation fulfill];
+  };
+
+  XCTestExpectation *expectation = [self expectationWithDescription:@"completion handler"];
+  [fetcher beginFetchWithCompletionHandler:^(NSData *data, NSError *error) {
+    // Since the test fails the redirect, we just want to make sure the fetch failed.
+    XCTAssertNil(data);
+    XCTAssertEqual(error.code, 302);
+    [expectation fulfill];
+  }];
+  [self waitForExpectationsWithTimeout:_timeoutInterval handler:nil];
+  [self assertCallbacksReleasedForFetcher:fetcher];
+
+  WAIT_FOR_START_STOP_NOTIFICATION_EXPECTATIONS();
+
+  XCTAssertEqual(fnctr.fetchStarted, 1, @"%@", fnctr.fetchersStartedDescriptions);
+  XCTAssertEqual(fnctr.fetchStopped, 1, @"%@", fnctr.fetchersStoppedDescriptions);
+  XCTAssertEqual(fnctr.fetchCompletionInvoked, 1);
+  XCTAssertEqual(fnctr.retryDelayStarted, 0);
+  XCTAssertEqual(fnctr.retryDelayStopped, 0);
+#if GTM_BACKGROUND_TASK_FETCHING
+  [self waitForBackgroundTaskEndedNotifications:fnctr];
+  XCTAssertEqual(fnctr.backgroundTasksStarted.count, (NSUInteger)1);
+  XCTAssertEqualObjects(fnctr.backgroundTasksStarted, fnctr.backgroundTasksEnded);
+#endif
+}
+
+- (void)testRedirectFetch_StripsSensitiveHeadersOnCrossOriginRedirect_WithoutFetcherService {
+  _fetcherService = nil;
+  [self testRedirectFetch_StripsSensitiveHeadersOnCrossOriginRedirect];
+}
+
+- (void)testRedirectFetch_PreservesSensitiveHeadersOnSameOriginRedirect {
+  if (!_isServerRunning) return;
+
+  NSString *sameOriginURLString = [self localURLStringToTestFileName:kGTMGettysburgFileName
+                                                          parameters:@{@"redirected" : @"1"}];
+  [self runCancelledRedirectFetchToURL:[NSURL URLWithString:sameOriginURLString]
+      configureFetcher:^(GTMSessionFetcher *fetcher) {
+        [fetcher setRequestValue:@"Bearer test_token" forHTTPHeaderField:@"Authorization"];
+        [fetcher setRequestValue:@"SecretKey" forHTTPHeaderField:@"X-Server-Key"];
+      }
+      checkRedirectRequest:^(NSURLRequest *redirectRequest) {
+        XCTAssertEqualObjects([redirectRequest valueForHTTPHeaderField:@"Authorization"],
+                              @"Bearer test_token");
+        XCTAssertEqualObjects([redirectRequest valueForHTTPHeaderField:@"X-Server-Key"],
+                              @"SecretKey");
+      }];
+}
+
+- (void)testRedirectFetch_PreservesSensitiveHeadersOnSameOriginRedirect_WithoutFetcherService {
+  _fetcherService = nil;
+  [self testRedirectFetch_PreservesSensitiveHeadersOnSameOriginRedirect];
+}
+
+// The test server's redirect target is the same host on a different port, which is a different
+// origin.
+- (void)testRedirectFetch_StripsSensitiveHeadersOnSameHostDifferentPortRedirect {
+  if (!_isServerRunning) return;
+
+  CREATE_START_STOP_NOTIFICATION_EXPECTATIONS(1, 1);
+
+  FetcherNotificationsCounter *fnctr = [[FetcherNotificationsCounter alloc] init];
+  [_testServer setRedirectEnabled:YES];
+
+  if (![_testServer isRedirectEnabled]) {
+    XCTFail(@"RedirectServer failed to start");
+    return;
+  }
+
+  NSString *localURLString = [self localURLStringToTestFileName:kGTMGettysburgFileName];
+
+  GTMSessionFetcher *fetcher = [self fetcherWithURLString:localURLString];
+  [fetcher setRequestValue:@"Bearer test_token" forHTTPHeaderField:@"Authorization"];
+  [fetcher setRequestValue:@"Proxy-Bearer test_token" forHTTPHeaderField:@"Proxy-Authorization"];
+  [fetcher setRequestValue:@"SecretKey" forHTTPHeaderField:@"X-Server-Key"];
+  // Non-sensitive headers that should NOT be stripped across redirects.
+  [fetcher setRequestValue:@"CustomAppValue" forHTTPHeaderField:@"X-Custom-App-Header"];
+  [fetcher setRequestValue:@"en-US,en;q=0.9" forHTTPHeaderField:@"Accept-Language"];
+  [fetcher setRequestValue:@"v1.2.3" forHTTPHeaderField:@"X-Client-Version"];
+
+  XCTestExpectation *redirectExpectation = [self expectationWithDescription:@"redirect called"];
+  fetcher.willRedirectBlock = ^(NSHTTPURLResponse *redirectResponse, NSURLRequest *redirectRequest,
+                                GTMSessionFetcherWillRedirectResponse response) {
+    XCTAssertEqualObjects(redirectResponse.URL.host, redirectRequest.URL.host);
+    XCTAssertNotEqualObjects(redirectResponse.URL.port, redirectRequest.URL.port);
+    XCTAssertNil([redirectRequest valueForHTTPHeaderField:@"Authorization"]);
+    XCTAssertNil([redirectRequest valueForHTTPHeaderField:@"Proxy-Authorization"]);
+    XCTAssertNil([redirectRequest valueForHTTPHeaderField:@"X-Server-Key"]);
+    XCTAssertEqualObjects([redirectRequest.allHTTPHeaderFields objectForKey:@"X-Custom-App-Header"],
+                          @"CustomAppValue");
+    XCTAssertEqualObjects([redirectRequest.allHTTPHeaderFields objectForKey:@"Accept-Language"],
+                          @"en-US,en;q=0.9");
+    XCTAssertEqualObjects([redirectRequest.allHTTPHeaderFields objectForKey:@"X-Client-Version"],
+                          @"v1.2.3");
+    // Cancel the redirect, don't really want to reach the redirect server.
+    response(nil);
+    [redirectExpectation fulfill];
+  };
+
+  XCTestExpectation *expectation = [self expectationWithDescription:@"completion handler"];
+  [fetcher beginFetchWithCompletionHandler:^(NSData *data, NSError *error) {
+    // Since the test fails the redirect, we just want to make sure the fetch failed.
+    XCTAssertNil(data);
+    XCTAssertEqual(error.code, 302);
+    [expectation fulfill];
+  }];
+  [self waitForExpectationsWithTimeout:_timeoutInterval handler:nil];
+  [self assertCallbacksReleasedForFetcher:fetcher];
+
+  WAIT_FOR_START_STOP_NOTIFICATION_EXPECTATIONS();
+
+  XCTAssertEqual(fnctr.fetchStarted, 1, @"%@", fnctr.fetchersStartedDescriptions);
+  XCTAssertEqual(fnctr.fetchStopped, 1, @"%@", fnctr.fetchersStoppedDescriptions);
+  XCTAssertEqual(fnctr.fetchCompletionInvoked, 1);
+  XCTAssertEqual(fnctr.retryDelayStarted, 0);
+  XCTAssertEqual(fnctr.retryDelayStopped, 0);
+#if GTM_BACKGROUND_TASK_FETCHING
+  [self waitForBackgroundTaskEndedNotifications:fnctr];
+  XCTAssertEqual(fnctr.backgroundTasksStarted.count, (NSUInteger)1);
+  XCTAssertEqualObjects(fnctr.backgroundTasksStarted, fnctr.backgroundTasksEnded);
+#endif
+}
+
+- (void)
+    testRedirectFetch_StripsSensitiveHeadersOnSameHostDifferentPortRedirect_WithoutFetcherService {
+  _fetcherService = nil;
+  [self testRedirectFetch_StripsSensitiveHeadersOnSameHostDifferentPortRedirect];
+}
+
+- (void)testRedirectFetch_PreservesSensitiveHeadersOnTrustedDomainRedirect {
+  if (!_isServerRunning) return;
+
+  CREATE_START_STOP_NOTIFICATION_EXPECTATIONS(1, 1);
+
+  FetcherNotificationsCounter *fnctr = [[FetcherNotificationsCounter alloc] init];
+  [_testServer setRedirectURL:[NSURL URLWithString:@"https://example.com/"]];
+
+  if (![_testServer isRedirectEnabled]) {
+    XCTFail(@"RedirectServer failed to start");
+    return;
+  }
+
+  NSString *localURLString = [self localURLStringToTestFileName:kGTMGettysburgFileName];
+
+  GTMSessionFetcher *fetcher = [self fetcherWithURLString:localURLString];
+  fetcher.trustedRedirectHostDomains = @[ @"example.com" ];
+  [fetcher setRequestValue:@"Bearer test_token" forHTTPHeaderField:@"Authorization"];
+  [fetcher setRequestValue:@"Proxy-Bearer test_token" forHTTPHeaderField:@"Proxy-Authorization"];
+  [fetcher setRequestValue:@"SecretKey" forHTTPHeaderField:@"X-Server-Key"];
+  [fetcher setRequestValue:@"CustomAppValue" forHTTPHeaderField:@"X-Custom-App-Header"];
+
+  XCTestExpectation *redirectExpectation = [self expectationWithDescription:@"redirect called"];
+  fetcher.willRedirectBlock = ^(NSHTTPURLResponse *redirectResponse, NSURLRequest *redirectRequest,
+                                GTMSessionFetcherWillRedirectResponse response) {
+    XCTAssertEqualObjects([redirectRequest.allHTTPHeaderFields objectForKey:@"Authorization"],
+                          @"Bearer test_token");
+    XCTAssertEqualObjects([redirectRequest.allHTTPHeaderFields objectForKey:@"Proxy-Authorization"],
+                          @"Proxy-Bearer test_token");
+    XCTAssertEqualObjects([redirectRequest.allHTTPHeaderFields objectForKey:@"X-Server-Key"],
+                          @"SecretKey");
+    XCTAssertEqualObjects([redirectRequest.allHTTPHeaderFields objectForKey:@"X-Custom-App-Header"],
+                          @"CustomAppValue");
+    // Cancel the redirect, don't really want to reach the external site.
+    response(nil);
+    [redirectExpectation fulfill];
+  };
+
+  XCTestExpectation *expectation = [self expectationWithDescription:@"completion handler"];
+  [fetcher beginFetchWithCompletionHandler:^(NSData *data, NSError *error) {
+    XCTAssertNil(data);
+    XCTAssertEqual(error.code, 302);
+    [expectation fulfill];
+  }];
+  [self waitForExpectationsWithTimeout:_timeoutInterval handler:nil];
+  [self assertCallbacksReleasedForFetcher:fetcher];
+
+  WAIT_FOR_START_STOP_NOTIFICATION_EXPECTATIONS();
+
+  XCTAssertEqual(fnctr.fetchStarted, 1, @"%@", fnctr.fetchersStartedDescriptions);
+  XCTAssertEqual(fnctr.fetchStopped, 1, @"%@", fnctr.fetchersStoppedDescriptions);
+  XCTAssertEqual(fnctr.fetchCompletionInvoked, 1);
+  XCTAssertEqual(fnctr.retryDelayStarted, 0);
+  XCTAssertEqual(fnctr.retryDelayStopped, 0);
+#if GTM_BACKGROUND_TASK_FETCHING
+  [self waitForBackgroundTaskEndedNotifications:fnctr];
+  XCTAssertEqual(fnctr.backgroundTasksStarted.count, (NSUInteger)1);
+  XCTAssertEqualObjects(fnctr.backgroundTasksStarted, fnctr.backgroundTasksEnded);
+#endif
+}
+
+- (void)testRedirectFetch_PreservesSensitiveHeadersOnTrustedSubdomainRedirect {
+  if (!_isServerRunning) return;
+
+  CREATE_START_STOP_NOTIFICATION_EXPECTATIONS(1, 1);
+
+  FetcherNotificationsCounter *fnctr = [[FetcherNotificationsCounter alloc] init];
+  [_testServer setRedirectURL:[NSURL URLWithString:@"https://sub.example.com/"]];
+
+  if (![_testServer isRedirectEnabled]) {
+    XCTFail(@"RedirectServer failed to start");
+    return;
+  }
+
+  NSString *localURLString = [self localURLStringToTestFileName:kGTMGettysburgFileName];
+
+  GTMSessionFetcher *fetcher = [self fetcherWithURLString:localURLString];
+  fetcher.trustedRedirectHostDomains = @[ @"example.com" ];
+  [fetcher setRequestValue:@"Bearer test_token" forHTTPHeaderField:@"Authorization"];
+  [fetcher setRequestValue:@"Proxy-Bearer test_token" forHTTPHeaderField:@"Proxy-Authorization"];
+  [fetcher setRequestValue:@"SecretKey" forHTTPHeaderField:@"X-Server-Key"];
+
+  XCTestExpectation *redirectExpectation = [self expectationWithDescription:@"redirect called"];
+  fetcher.willRedirectBlock = ^(NSHTTPURLResponse *redirectResponse, NSURLRequest *redirectRequest,
+                                GTMSessionFetcherWillRedirectResponse response) {
+    XCTAssertEqualObjects([redirectRequest.allHTTPHeaderFields objectForKey:@"Authorization"],
+                          @"Bearer test_token");
+    XCTAssertEqualObjects([redirectRequest.allHTTPHeaderFields objectForKey:@"Proxy-Authorization"],
+                          @"Proxy-Bearer test_token");
+    XCTAssertEqualObjects([redirectRequest.allHTTPHeaderFields objectForKey:@"X-Server-Key"],
+                          @"SecretKey");
+    response(nil);
+    [redirectExpectation fulfill];
+  };
+
+  XCTestExpectation *expectation = [self expectationWithDescription:@"completion handler"];
+  [fetcher beginFetchWithCompletionHandler:^(NSData *data, NSError *error) {
+    XCTAssertNil(data);
+    XCTAssertEqual(error.code, 302);
+    [expectation fulfill];
+  }];
+  [self waitForExpectationsWithTimeout:_timeoutInterval handler:nil];
+  [self assertCallbacksReleasedForFetcher:fetcher];
+
+  WAIT_FOR_START_STOP_NOTIFICATION_EXPECTATIONS();
+
+  XCTAssertEqual(fnctr.fetchStarted, 1, @"%@", fnctr.fetchersStartedDescriptions);
+  XCTAssertEqual(fnctr.fetchStopped, 1, @"%@", fnctr.fetchersStoppedDescriptions);
+  XCTAssertEqual(fnctr.fetchCompletionInvoked, 1);
+  XCTAssertEqual(fnctr.retryDelayStarted, 0);
+  XCTAssertEqual(fnctr.retryDelayStopped, 0);
+#if GTM_BACKGROUND_TASK_FETCHING
+  [self waitForBackgroundTaskEndedNotifications:fnctr];
+  XCTAssertEqual(fnctr.backgroundTasksStarted.count, (NSUInteger)1);
+  XCTAssertEqualObjects(fnctr.backgroundTasksStarted, fnctr.backgroundTasksEnded);
+#endif
+}
+
+- (void)testRedirectFetch_StripsSensitiveHeadersOnPartialDomainRedirect {
+  if (!_isServerRunning) return;
+
+  CREATE_START_STOP_NOTIFICATION_EXPECTATIONS(1, 1);
+
+  FetcherNotificationsCounter *fnctr = [[FetcherNotificationsCounter alloc] init];
+  [_testServer setRedirectURL:[NSURL URLWithString:@"https://notexample.com/"]];
+
+  if (![_testServer isRedirectEnabled]) {
+    XCTFail(@"RedirectServer failed to start");
+    return;
+  }
+
+  NSString *localURLString = [self localURLStringToTestFileName:kGTMGettysburgFileName];
+
+  GTMSessionFetcher *fetcher = [self fetcherWithURLString:localURLString];
+  fetcher.trustedRedirectHostDomains = @[ @"example.com" ];
+  [fetcher setRequestValue:@"Bearer test_token" forHTTPHeaderField:@"Authorization"];
+  [fetcher setRequestValue:@"Proxy-Bearer test_token" forHTTPHeaderField:@"Proxy-Authorization"];
+  [fetcher setRequestValue:@"CustomAppValue" forHTTPHeaderField:@"X-Custom-App-Header"];
+
+  XCTestExpectation *redirectExpectation = [self expectationWithDescription:@"redirect called"];
+  fetcher.willRedirectBlock = ^(NSHTTPURLResponse *redirectResponse, NSURLRequest *redirectRequest,
+                                GTMSessionFetcherWillRedirectResponse response) {
+    XCTAssertNil([redirectRequest.allHTTPHeaderFields objectForKey:@"Authorization"]);
+    XCTAssertNil([redirectRequest.allHTTPHeaderFields objectForKey:@"Proxy-Authorization"]);
+    XCTAssertEqualObjects([redirectRequest.allHTTPHeaderFields objectForKey:@"X-Custom-App-Header"],
+                          @"CustomAppValue");
+    response(nil);
+    [redirectExpectation fulfill];
+  };
+
+  XCTestExpectation *expectation = [self expectationWithDescription:@"completion handler"];
+  [fetcher beginFetchWithCompletionHandler:^(NSData *data, NSError *error) {
+    XCTAssertNil(data);
+    XCTAssertEqual(error.code, 302);
+    [expectation fulfill];
+  }];
+  [self waitForExpectationsWithTimeout:_timeoutInterval handler:nil];
+  [self assertCallbacksReleasedForFetcher:fetcher];
+
+  WAIT_FOR_START_STOP_NOTIFICATION_EXPECTATIONS();
+
+  XCTAssertEqual(fnctr.fetchStarted, 1, @"%@", fnctr.fetchersStartedDescriptions);
+  XCTAssertEqual(fnctr.fetchStopped, 1, @"%@", fnctr.fetchersStoppedDescriptions);
+  XCTAssertEqual(fnctr.fetchCompletionInvoked, 1);
+  XCTAssertEqual(fnctr.retryDelayStarted, 0);
+  XCTAssertEqual(fnctr.retryDelayStopped, 0);
+#if GTM_BACKGROUND_TASK_FETCHING
+  [self waitForBackgroundTaskEndedNotifications:fnctr];
+  XCTAssertEqual(fnctr.backgroundTasksStarted.count, (NSUInteger)1);
+  XCTAssertEqualObjects(fnctr.backgroundTasksStarted, fnctr.backgroundTasksEnded);
+#endif
+}
+
+// Fetches the Gettysburg file from the test server, which redirects to `redirectURL`. Calls
+// `checkRedirectRequest` with the request the fetcher proposes for the redirect, then cancels the
+// redirect so nothing is sent to `redirectURL`.
+- (void)runCancelledRedirectFetchToURL:(NSURL *)redirectURL
+                      configureFetcher:(void (^)(GTMSessionFetcher *fetcher))configureFetcher
+                  checkRedirectRequest:
+                      (void (^)(NSURLRequest *redirectRequest))checkRedirectRequest {
+  CREATE_START_STOP_NOTIFICATION_EXPECTATIONS(1, 1);
+
+  FetcherNotificationsCounter *fnctr = [[FetcherNotificationsCounter alloc] init];
+  [_testServer setRedirectURL:redirectURL];
+
+  if (![_testServer isRedirectEnabled]) {
+    XCTFail(@"RedirectServer failed to start");
+    return;
+  }
+
+  NSString *localURLString = [self localURLStringToTestFileName:kGTMGettysburgFileName];
+  GTMSessionFetcher *fetcher = [self fetcherWithURLString:localURLString];
+  configureFetcher(fetcher);
+
+  XCTestExpectation *redirectExpectation = [self expectationWithDescription:@"redirect called"];
+  fetcher.willRedirectBlock = ^(NSHTTPURLResponse *redirectResponse, NSURLRequest *redirectRequest,
+                                GTMSessionFetcherWillRedirectResponse response) {
+    checkRedirectRequest(redirectRequest);
+    response(nil);
+    [redirectExpectation fulfill];
+  };
+
+  XCTestExpectation *expectation = [self expectationWithDescription:@"completion handler"];
+  [fetcher beginFetchWithCompletionHandler:^(NSData *data, NSError *error) {
+    XCTAssertNil(data);
+    XCTAssertEqual(error.code, 302);
+    [expectation fulfill];
+  }];
+  [self waitForExpectationsWithTimeout:_timeoutInterval handler:nil];
+  [self assertCallbacksReleasedForFetcher:fetcher];
+
+  WAIT_FOR_START_STOP_NOTIFICATION_EXPECTATIONS();
+
+  XCTAssertEqual(fnctr.fetchStarted, 1, @"%@", fnctr.fetchersStartedDescriptions);
+  XCTAssertEqual(fnctr.fetchStopped, 1, @"%@", fnctr.fetchersStoppedDescriptions);
+  XCTAssertEqual(fnctr.fetchCompletionInvoked, 1);
+}
+
+// NSURLSession only strips Authorization/Cookie style headers from its proposed redirect request,
+// so other sensitive headers must be stripped after its headers are merged in.
+- (void)testRedirectFetch_StripsCustomSensitiveHeadersOnCrossOriginRedirect {
+  if (!_isServerRunning) return;
+
+  [self runCancelledRedirectFetchToURL:[NSURL URLWithString:@"http://example.com/"]
+      configureFetcher:^(GTMSessionFetcher *fetcher) {
+        [fetcher setRequestValue:@"test_api_key" forHTTPHeaderField:@"X-Goog-Api-Key"];
+        [fetcher setRequestValue:@"server_secret_key" forHTTPHeaderField:@"X-Server-Key"];
+        [fetcher setRequestValue:@"0" forHTTPHeaderField:@"X-Goog-AuthUser"];
+        [fetcher setRequestValue:@"rollout_secret_token"
+              forHTTPHeaderField:@"X-Client-Rollout-Token"];
+        [fetcher setRequestValue:@"binding_val" forHTTPHeaderField:@"Sec-Token-Binding"];
+        [fetcher setRequestValue:@"provided_id"
+              forHTTPHeaderField:@"Sec-Provided-Token-Binding-ID"];
+        [fetcher setRequestValue:@"referred_id"
+              forHTTPHeaderField:@"Sec-Referred-Token-Binding-ID"];
+        [fetcher setRequestValue:@"CustomAppValue" forHTTPHeaderField:@"X-Custom-App-Header"];
+      }
+      checkRedirectRequest:^(NSURLRequest *redirectRequest) {
+        XCTAssertNil([redirectRequest valueForHTTPHeaderField:@"X-Goog-Api-Key"]);
+        XCTAssertNil([redirectRequest valueForHTTPHeaderField:@"X-Server-Key"]);
+        XCTAssertNil([redirectRequest valueForHTTPHeaderField:@"X-Goog-AuthUser"]);
+        XCTAssertNil([redirectRequest valueForHTTPHeaderField:@"X-Client-Rollout-Token"]);
+        XCTAssertNil([redirectRequest valueForHTTPHeaderField:@"Sec-Token-Binding"]);
+        XCTAssertNil([redirectRequest valueForHTTPHeaderField:@"Sec-Provided-Token-Binding-ID"]);
+        XCTAssertNil([redirectRequest valueForHTTPHeaderField:@"Sec-Referred-Token-Binding-ID"]);
+        XCTAssertEqualObjects([redirectRequest valueForHTTPHeaderField:@"X-Custom-App-Header"],
+                              @"CustomAppValue");
+      }];
+}
+
+- (void)testRedirectFetch_StripsCustomSensitiveHeadersOnCrossOriginRedirect_WithoutFetcherService {
+  _fetcherService = nil;
+  [self testRedirectFetch_StripsCustomSensitiveHeadersOnCrossOriginRedirect];
+}
+
+- (void)testRedirectFetch_StripsSensitiveHeadersCaseInsensitivelyOnCrossOriginRedirect {
+  if (!_isServerRunning) return;
+
+  [self runCancelledRedirectFetchToURL:[NSURL URLWithString:@"http://example.com/"]
+      configureFetcher:^(GTMSessionFetcher *fetcher) {
+        [fetcher setRequestValue:@"0" forHTTPHeaderField:@"X-Goog-Authuser"];
+        [fetcher setRequestValue:@"test_api_key" forHTTPHeaderField:@"x-goog-api-key"];
+        [fetcher setRequestValue:@"secret_token" forHTTPHeaderField:@"x-access-token"];
+        [fetcher setRequestValue:@"Bearer test_token" forHTTPHeaderField:@"authorization"];
+        [fetcher setRequestValue:@"CustomAppValue" forHTTPHeaderField:@"x-custom-app-header"];
+      }
+      checkRedirectRequest:^(NSURLRequest *redirectRequest) {
+        XCTAssertNil([redirectRequest valueForHTTPHeaderField:@"X-Goog-Authuser"]);
+        XCTAssertNil([redirectRequest valueForHTTPHeaderField:@"x-goog-api-key"]);
+        XCTAssertNil([redirectRequest valueForHTTPHeaderField:@"x-access-token"]);
+        XCTAssertNil([redirectRequest valueForHTTPHeaderField:@"authorization"]);
+        XCTAssertEqualObjects([redirectRequest valueForHTTPHeaderField:@"x-custom-app-header"],
+                              @"CustomAppValue");
+      }];
+}
+
+- (void)
+    testRedirectFetch_StripsSensitiveHeadersCaseInsensitivelyOnCrossOriginRedirect_WithoutFetcherService {
+  _fetcherService = nil;
+  [self testRedirectFetch_StripsSensitiveHeadersCaseInsensitivelyOnCrossOriginRedirect];
+}
+
+// Credentials must not be forwarded over plain http, even to a trusted domain.
+- (void)testRedirectFetch_StripsSensitiveHeadersOnCleartextTrustedDomainRedirect {
+  if (!_isServerRunning) return;
+
+  [self runCancelledRedirectFetchToURL:[NSURL URLWithString:@"http://example.com/"]
+      configureFetcher:^(GTMSessionFetcher *fetcher) {
+        fetcher.trustedRedirectHostDomains = @[ @"example.com" ];
+        [fetcher setRequestValue:@"Bearer test_token" forHTTPHeaderField:@"Authorization"];
+        [fetcher setRequestValue:@"SID=secret_session" forHTTPHeaderField:@"Cookie"];
+        [fetcher setRequestValue:@"SecretKey" forHTTPHeaderField:@"X-Server-Key"];
+        [fetcher setRequestValue:@"CustomAppValue" forHTTPHeaderField:@"X-Custom-App-Header"];
+      }
+      checkRedirectRequest:^(NSURLRequest *redirectRequest) {
+        XCTAssertNil([redirectRequest valueForHTTPHeaderField:@"Authorization"]);
+        XCTAssertNil([redirectRequest valueForHTTPHeaderField:@"Cookie"]);
+        XCTAssertNil([redirectRequest valueForHTTPHeaderField:@"X-Server-Key"]);
+        XCTAssertEqualObjects([redirectRequest valueForHTTPHeaderField:@"X-Custom-App-Header"],
+                              @"CustomAppValue");
+      }];
+}
+
+- (void)
+    testRedirectFetch_StripsSensitiveHeadersOnCleartextTrustedDomainRedirect_WithoutFetcherService {
+  _fetcherService = nil;
+  [self testRedirectFetch_StripsSensitiveHeadersOnCleartextTrustedDomainRedirect];
 }
 
 - (void)testRetryFetches {
@@ -4020,6 +4500,65 @@ typedef void (^StopFetchingCallbackTestBlock)(GTMSessionFetcher *fetcher);
       dispatch_sync(callbackQueue, ^{
                     });
     }
+  }
+}
+
+// Test checking same-origin URL comparison for redirects to ensure sensitive credentials are only
+// preserved when redirecting to the same origin (or secure HTTPS upgrade on same host and port).
+- (void)testFetcherIsSameOriginURLHandling {
+  NSArray<NSArray<id> *> *testCases = @[
+    // Same origin (http, same host, default port)
+    @[ @"http://example.com/path1", @"http://example.com/path2", @YES ],
+    // Same origin (https, same host, default port)
+    @[ @"https://example.com/path1", @"https://example.com/path2", @YES ],
+    // Same origin (explicit default port)
+    @[ @"https://example.com:443/path1", @"https://example.com/path2", @YES ],
+    @[ @"http://example.com:80/path1", @"http://example.com/path2", @YES ],
+    // Same origin (custom port)
+    @[ @"https://example.com:8443/path1", @"https://example.com:8443/path2", @YES ],
+    @[ @"https://example.com/path1", @"https://example.com:8443/path2", @NO ],
+    @[ @"https://example.com:8443/path2", @"https://example.com/path1", @NO ],
+    // Case-insensitive host comparison
+    @[ @"https://EXAMPLE.COM/path1", @"https://example.com/path2", @YES ],
+    // HTTPS upgrade on same host (default ports)
+    @[ @"http://example.com/path1", @"https://example.com/path2", @YES ],
+    @[ @"http://example.com:80/path1", @"https://example.com:443/path2", @YES ],
+    @[ @"http://example.com:8443/path1", @"https://example.com:8443/path2", @YES ],
+    // HTTPS to HTTP downgrade -> disallowed
+    @[ @"https://example.com/path1", @"http://example.com/path2", @NO ],
+    // Different hosts -> cross-origin
+    @[ @"https://example.com/path1", @"https://other.com/path2", @NO ],
+    @[ @"https://example.com/path1", @"https://sub.example.com/path2", @NO ],
+    // Different ports -> cross-origin
+    @[ @"https://example.com:8443/path1", @"https://example.com:9443/path2", @NO ],
+    @[ @"http://example.com:8080/path1", @"http://example.com:8081/path2", @NO ],
+    // Different schemes
+    @[ @"http://example.com/path1", @"mailto:foo@example.com", @NO ],
+    @[ @"mailto:foo@example.com", @"https://example.com/path2", @NO ],
+    @[ @"foo://example.com/path1", @"bar://example.com/path2", @NO ],
+    // Odd schemes
+    @[ @"foo://example.com/path1", @"foo://example.com/path2", @YES ],
+    @[ @"foo://example.com:123/path1", @"foo://example.com:123/path2", @YES ],
+    @[ @"foo://example.com:123/path1", @"foo://example.com/path2", @NO ],
+    @[ @"foo://example.com/path1", @"foo://example.com:123/path2", @NO ],
+    @[ @"foo://example.com:123/path1", @"foo://example.com:456/path2", @NO ],
+    // Empty host / hostless URLs -> NO
+    @[ @"file:///path1", @"file:///path2", @NO ],
+    @[ @"http:///path1", @"http:///path2", @NO ],
+    // Nil URLs -> NO
+    @[ @"[nil]", @"https://example.com/", @NO ],
+    @[ @"https://example.com/", @"[nil]", @NO ],
+  ];
+
+  NSURL * (^toNSURL)(NSString *) = ^NSURL *(NSString *s) {
+    return [s isEqual:@"[nil]"] ? nil : [NSURL URLWithString:s];
+  };
+
+  for (NSArray<id> *testCase in testCases) {
+    BOOL isSameOrigin = [GTMSessionFetcher isSameOriginWithOriginalURL:toNSURL(testCase[0])
+                                                           redirectURL:toNSURL(testCase[1])];
+    XCTAssertEqual(isSameOrigin, [testCase[2] boolValue], @"Failed for %@ -> %@", testCase[0],
+                   testCase[1]);
   }
 }
 

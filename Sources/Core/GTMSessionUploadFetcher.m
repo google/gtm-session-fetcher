@@ -1615,6 +1615,7 @@ NSString *const kGTMSessionFetcherUploadInitialBackoffStartedNotification =
   chunkFetcher.allowedInsecureSchemes = self.allowedInsecureSchemes;
   chunkFetcher.allowLocalhostRequest = self.allowLocalhostRequest;
   chunkFetcher.allowInvalidServerCertificates = self.allowInvalidServerCertificates;
+  chunkFetcher.trustedRedirectHostDomains = self.trustedRedirectHostDomains;
   chunkFetcher.stopFetchingTriggersCompletionHandler = self.stopFetchingTriggersCompletionHandler;
   chunkFetcher.useUploadTask = !isQueryFetch;
 
