@@ -145,6 +145,7 @@ static NSString *const kEtag = @"GoodETag";
 @implementation GTMSessionFetcherTestServer {
   GTMHTTPServer *_server;
   GTMHTTPServer *_redirectServer;
+  NSURL *_redirectURL;
   GTMHTTPAuthenticationType _httpAuthenticationType;
   GTMHTTPAuthenticationType _lastHTTPAuthenticationType;
   NSDictionary<NSString *, NSData *> *_resourceMap;
@@ -206,7 +207,13 @@ static NSString *const kEtag = @"GoodETag";
     }
   } else {
     _redirectServer = nil;
+    _redirectURL = nil;
   }
+}
+
+- (void)setRedirectURL:(NSURL *)redirectURL {
+  [self setRedirectEnabled:YES];
+  _redirectURL = [redirectURL copy];
 }
 
 - (void)setHTTPAuthenticationType:(GTMHTTPAuthenticationType)authenticationType
@@ -638,6 +645,10 @@ static NSString *const kEtag = @"GoodETag";
   if ((server != _server) || !_redirectServer) return nil;
   NSURL *originalURL = request.URL;
   if (!originalURL) return nil;
+
+  if (_redirectURL) {
+    return _redirectURL;
+  }
 
   NSURLComponents *urlComponents = [[NSURLComponents alloc] initWithURL:originalURL
                                                 resolvingAgainstBaseURL:YES];

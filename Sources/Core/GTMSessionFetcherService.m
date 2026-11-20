@@ -113,6 +113,7 @@ static id<GTMUserAgentProvider> SharedStandardUserAgentProvider(void) {
   NSArray<NSString *> *_allowedInsecureSchemes GTM_ATOMIC_ONLY_IVAR;
   BOOL _allowLocalhostRequest GTM_ATOMIC_ONLY_IVAR;
   BOOL _allowInvalidServerCertificates GTM_ATOMIC_ONLY_IVAR;
+  NSArray<NSString *> *_trustedRedirectHostDomains GTM_ATOMIC_ONLY_IVAR;
 
   BOOL _retryEnabled GTM_ATOMIC_ONLY_IVAR;
   GTMSessionFetcherRetryBlock _retryBlock GTM_ATOMIC_ONLY_IVAR;
@@ -153,6 +154,7 @@ static id<GTMUserAgentProvider> SharedStandardUserAgentProvider(void) {
             allowedInsecureSchemes = _allowedInsecureSchemes,
             allowLocalhostRequest = _allowLocalhostRequest,
             allowInvalidServerCertificates = _allowInvalidServerCertificates,
+            trustedRedirectHostDomains = _trustedRedirectHostDomains,
             retryEnabled = _retryEnabled,
             retryBlock = _retryBlock,
             maxRetryInterval = _maxRetryInterval,
@@ -235,6 +237,7 @@ static id<GTMUserAgentProvider> SharedStandardUserAgentProvider(void) {
   fetcher.allowedInsecureSchemes = self.allowedInsecureSchemes;
   fetcher.allowLocalhostRequest = self.allowLocalhostRequest;
   fetcher.allowInvalidServerCertificates = self.allowInvalidServerCertificates;
+  fetcher.trustedRedirectHostDomains = self.trustedRedirectHostDomains;
   fetcher.configurationBlock = self.configurationBlock;
   fetcher.retryEnabled = self.retryEnabled;
   fetcher.retryBlock = self.retryBlock;

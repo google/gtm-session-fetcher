@@ -35,6 +35,9 @@ typedef enum {
 - (BOOL)isRedirectEnabled;
 - (void)setRedirectEnabled:(BOOL)isRedirectEnabled;
 
+// Provide a custom URL for all requests to get redirected to. Implicitly enables redirect support.
+- (void)setRedirectURL:(NSURL *)redirectURL;
+
 - (void)setHTTPAuthenticationType:(GTMHTTPAuthenticationType)authenticationType
                          username:(NSString *)username
                          password:(NSString *)password;
