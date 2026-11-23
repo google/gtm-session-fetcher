@@ -555,6 +555,9 @@ static bool IsCurrentProcessBeingDebugged(void) {
   GTMSessionFetcherService *service = [[GTMSessionFetcherService alloc] init];
   service.maxRunningFetchersPerHost = 2;
   service.allowLocalhostRequest = YES;
+  // Avoid async User-Agent lookup so fetches start synchronously.
+  service.userAgentProvider =
+      [[GTMUserAgentStringProvider alloc] initWithUserAgentString:@"StopAllFetchersTest"];
 
   // Create three fetchers for each of two URLs, so there should be
   // two running and one delayed for each.
@@ -653,6 +656,9 @@ static bool IsCurrentProcessBeingDebugged(void) {
 
   GTMSessionFetcherService *service = [[GTMSessionFetcherService alloc] init];
   service.allowLocalhostRequest = YES;
+  // Avoid async User-Agent lookup so fetches start synchronously.
+  service.userAgentProvider =
+      [[GTMUserAgentStringProvider alloc] initWithUserAgentString:@"SessionReuseTest"];
 
   const NSTimeInterval kUnusedSessionTimeout = 3.0;
   service.unusedSessionTimeout = kUnusedSessionTimeout;
@@ -787,6 +793,9 @@ static bool IsCurrentProcessBeingDebugged(void) {
   // Until then, stopping this test from flaking by setting the session delegate queue to
   // be the main queue.
   service.sessionDelegateQueue = [NSOperationQueue mainQueue];
+  // Avoid async User-Agent lookup so fetches start synchronously.
+  service.userAgentProvider =
+      [[GTMUserAgentStringProvider alloc] initWithUserAgentString:@"SessionAbandonmentTest"];
 
   const NSTimeInterval kUnusedSessionTimeout = 3.0;
   service.unusedSessionTimeout = kUnusedSessionTimeout;
