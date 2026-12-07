@@ -45,15 +45,3 @@ To update the version number and push a release:
     _Generate release notes_ button in the toolbar is a good starting point and
     just updating as need for more/less detail (dropping comments about CI,
     updating the version number, etc.).
-
-1.  Publish the CocoaPod.
-
-    ```sh
-    pod trunk push --skip-tests GTMSessionFetcher.podspec
-    ```
-
-    NOTE: We use `--skip-tests` because CocoaPods has issues testing spec that
-    have tests and target watchOS. The CI setup also skips the tests for watchOS
-    for the same reason. Since we generally get testing on ever PR these seems
-    to be safe. If CI ever can start to enable watchOS tests, that running the
-    tests against as part of the push will be an option.

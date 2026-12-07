@@ -14,24 +14,6 @@ The Google Toolbox for Mac Session Fetcher is a set of classes to simplify HTTP 
 
 ## Adding the Library to a Project
 
-### Integration via CocoaPods
-
-NOTE: CocoaPods is spinning down in 2026,
-[Announcement](https://blog.cocoapods.org/CocoaPods-Specs-Repo/), so it is in
-your interest to move to Swift Package Manager (SwiftPM) before then.
-
-If you are building from CocoaPods, just use the pod provided: `GTMSessionFetcher`.
-
-The `Core` subspec includes the minimum parts of the library. There is also a `Full` subspec that includes some the multipart MIME uploads and downloads and [resumable-uploads](https://developers.google.com/gdata/docs/resumable_upload). The `LogView` subspec provides an iOS view that can easily be added to applications to allow viewing of the [logging](#http-logging) this library supports.
-
-For example, if use the `Full` support, you'd just need to add:
-
-```
-pod 'GTMSessionFetcher/Full'
-```
-
-To your `Podfile` and run `pod install`.
-
 ### Integration via Swift Package Manager (SwiftPM)
 
 Refer to the Xcode docs for how to add SwiftPM based dependences to the Xcode UI or via your `Package.swift` file.
@@ -42,9 +24,7 @@ For example, if you needed the _Full_ apis, you just need to depend on the `GTMS
 
 ### `#import`s and `@import`s
 
-Since CocoaPods and SwiftPM use different models for how things are built, the module names for `@import` directives will be specific to each packaging system.
-
-However, if consuming this library via Objective-C, all the packages export their headers as _GTMSessionFetcher/HEADER.h_, so you can always `#import` them as a framework import and that will work with either packaging system, i.e. - `#import <GTMSessionFetcher/GTMSessionFetcherService.h` and `#import <GTMSessionFetcher/GTMGatherInputStream.h`.
+If consuming this library via Objective-C, all the package exports its headers as _GTMSessionFetcher/HEADER.h_, so you can always `#import` them as a framework import and that will work with either packaging system, i.e. - `#import <GTMSessionFetcher/GTMSessionFetcherService.h` and `#import <GTMSessionFetcher/GTMGatherInputStream.h`.
 
 ## Usage
 
