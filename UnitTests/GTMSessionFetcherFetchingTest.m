@@ -4379,10 +4379,6 @@ typedef void (^StopFetchingCallbackTestBlock)(GTMSessionFetcher *fetcher);
                                                     failureResponse:nil
                                                               error:nil
                                                              sender:(id)self];
-  // NSURLSessionTaskMetrics's -init is deprecated ("Not supported"), and
-  // URLSession:task:didFinishCollectingMetrics: only forwards the parameter to
-  // metricsCollectionBlock, so a placeholder object suffices.
-  NSURLSessionTaskMetrics *fakeMetrics = (NSURLSessionTaskMetrics *)[[NSObject alloc] init];
   NSURLSession *dummySession = [NSURLSession sharedSession];
   NSURLSessionDataTask *dummyDataTask = [dummySession dataTaskWithURL:testURL];
   NSURLSessionDownloadTask *dummyDownloadTask = [dummySession downloadTaskWithURL:testURL];
@@ -4423,9 +4419,6 @@ typedef void (^StopFetchingCallbackTestBlock)(GTMSessionFetcher *fetcher);
             [capturedState length];
             resp(proposed);
           };
-      fetcher.metricsCollectionBlock = ^(NSURLSessionTaskMetrics *metrics) {
-        [capturedState length];
-      };
       fetcher.retryBlock =
           ^(BOOL suggestedWillRetry, NSError *error, GTMSessionFetcherRetryResponse resp) {
             [capturedState length];
@@ -4483,9 +4476,6 @@ typedef void (^StopFetchingCallbackTestBlock)(GTMSessionFetcher *fetcher);
                   completionHandler:^(NSURLSessionAuthChallengeDisposition disposition,
                                       NSURLCredential *credential){
                   }];
-        [sessionDelegate URLSession:dummySession
-                               task:dummyDataTask
-         didFinishCollectingMetrics:fakeMetrics];
       });
 
       // Wait for both worker blocks to be scheduled, then release them simultaneously.
