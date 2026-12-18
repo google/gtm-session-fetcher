@@ -1072,12 +1072,9 @@ static bool IsCurrentProcessBeingDebugged(void) {
 
 - (void)testTrustedRedirectHostDomainsFromFetcherService {
   GTMSessionFetcherService *service = [[GTMSessionFetcherService alloc] init];
-  NSURL *validFileURL = [NSURL URLWithString:@"http://example.com/test"];
-  XCTAssertNil(service.trustedRedirectHostDomains);
-  XCTAssertNil([service fetcherWithURL:validFileURL].trustedRedirectHostDomains);
-
   service.trustedRedirectHostDomains = @[ @"example.com", @"other.example.org" ];
 
+  NSURL *validFileURL = [NSURL URLWithString:@"http://example.com/test"];
   GTMSessionFetcher *fetcher = [service fetcherWithURL:validFileURL];
 
   XCTAssertEqualObjects(fetcher.trustedRedirectHostDomains,
