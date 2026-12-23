@@ -823,16 +823,13 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
 
   self.canShareSession = (service != nil) && !isRecreatingSession && !self.usingBackgroundSession;
 
-  if (!self.session) {
-    if (self.canShareSession) {
-      self.session = [service
-          sessionWithCreationBlock:^NSURLSession *(id<NSURLSessionDelegate> sessionDelegate) {
-            return [self createSessionWithDelegate:sessionDelegate
-                                 sessionIdentifier:priorSessionIdentifier];
-          }];
-    } else {
-      self.session = [self createSessionWithDelegate:self sessionIdentifier:priorSessionIdentifier];
-    }
+  // Create non-shared sessions eagerly (for reconnecting background sessions, creating
+  // sessionIdentifier synchronously before async startup stages, and standalone fetchers).
+  // Service-managed sessions (canShareSession == YES) are acquired right before creating the
+  // NSURLSessionTask below so we never hold a potentially stale session across delayed/async
+  // startup stages or race clearing self.session after queueing with the service.
+  if (!self.canShareSession && !self.session) {
+    self.session = [self createSessionWithDelegate:self sessionIdentifier:priorSessionIdentifier];
   }
 
   if (isRecreatingSession) {
@@ -882,17 +879,9 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
 
     BOOL shouldFetchNow = [service fetcherShouldBeginFetching:self];
     if (!shouldFetchNow) {
-      // The fetch is deferred, but will happen later.
-      //
-      // If this session is held by the fetcher service, clear the session now so that we don't
-      // assume it's still valid after the fetcher is restarted.
-      //
-      // NOTE: In hindsight, this could be a race, some other thread could be starting it while
-      // doing these checks/work, but it also doesn't seem safe to put the whole block in a
-      // since `@synchronized(self)` block.
-      if (self.canShareSession) {
-        self.session = nil;
-      }
+      // The fetch is deferred, and will be restarted later by the service.
+      // Do not touch any fetcher state after queueing with the service, as another thread may
+      // already be restarting this fetcher.
       return;
     }
 
@@ -918,11 +907,6 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
       // The User-Agent is already cached in memory, so set it synchronously.
       [fetchRequest setValue:cachedUserAgent forHTTPHeaderField:@"User-Agent"];
     } else if (userAgentProvider != nil) {
-      // If this session is held by the fetcher service, clear the session now so that we don't
-      // assume it's still valid after asynchronous User-Agent calculation completes.
-      if (self.canShareSession) {
-        self.session = nil;
-      }
       // The User-Agent is not cached in memory. Fetch it asynchronously.
       [self updateUserAgentAsynchronouslyForRequest:fetchRequest
                                   userAgentProvider:userAgentProvider
@@ -972,14 +956,6 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
   if (mayAuthorize && authorizer && !isDataRequest) {
     BOOL isAuthorized = [authorizer isAuthorizedRequest:fetchRequest];
     if (!isAuthorized) {
-      // Authorization needed.
-      //
-      // If this session is held by the fetcher service, clear the session now so that we don't
-      // assume it's still valid after authorization completes.
-      if (self.canShareSession) {
-        self.session = nil;
-      }
-
       // Authorizing the request will recursively call this beginFetch:mayDelay:
       // or failToBeginFetchWithError:.
       [self authorizeRequest];
@@ -990,15 +966,6 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
   if (mayDecorate && [service respondsToSelector:@selector(decorators)]) {
     NSArray<id<GTMFetcherDecoratorProtocol>> *decorators = service.decorators;
     if (decorators.count) {
-      // If this session is held by the fetcher service, clear the session now so that we don't
-      // assume it's still valid after decoration completes.
-      //
-      // The service will still hold on to the session, so as long as decoration doesn't take more
-      // than 30 seconds since the last request, the service's session will be re-used when the
-      // fetch actually starts.
-      if (self.canShareSession) {
-        self.session = nil;
-      }
       [self applyDecoratorsAtRequestWillStart:decorators startingAtIndex:0];
       return;
     }
@@ -1023,43 +990,59 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
 
   // finally, start the connection
 
+  // Acquire the service's session only once all delayed/async startup stages have completed,
+  // right before creating the task.
+  NSURLSession *session = self.session;
+  if (!session) {
+    if (self.canShareSession) {
+      session = [service
+          sessionWithCreationBlock:^NSURLSession *(id<NSURLSessionDelegate> sessionDelegate) {
+            return [self createSessionWithDelegate:sessionDelegate
+                                 sessionIdentifier:priorSessionIdentifier];
+          }];
+    } else {
+      session = [self createSessionWithDelegate:self sessionIdentifier:priorSessionIdentifier];
+    }
+    self.session = session;
+  }
+
   NSURLSessionTask *newSessionTask;
   BOOL needsDataAccumulator = NO;
   if (_downloadResumeData) {
-    newSessionTask = [_session downloadTaskWithResumeData:_downloadResumeData];
+    newSessionTask = [session downloadTaskWithResumeData:_downloadResumeData];
     GTMSESSION_ASSERT_DEBUG_OR_LOG(
         newSessionTask, @"Failed downloadTaskWithResumeData for %@, resume data %lu bytes",
-        _session, (unsigned long)_downloadResumeData.length);
+        session, (unsigned long)_downloadResumeData.length);
   } else if (_destinationFileURL && !isDataRequest) {
-    newSessionTask = [_session downloadTaskWithRequest:fetchRequest];
+    newSessionTask = [session downloadTaskWithRequest:fetchRequest];
     GTMSESSION_ASSERT_DEBUG_OR_LOG(newSessionTask, @"Failed downloadTaskWithRequest for %@, %@",
-                                   _session, fetchRequest);
+                                   session, fetchRequest);
   } else if (needsUploadTask) {
     if (bodyFileURL) {
-      newSessionTask = [_session uploadTaskWithRequest:fetchRequest fromFile:bodyFileURL];
+      newSessionTask = [session uploadTaskWithRequest:fetchRequest fromFile:bodyFileURL];
       GTMSESSION_ASSERT_DEBUG_OR_LOG(newSessionTask,
-                                     @"Failed uploadTaskWithRequest for %@, %@, file %@", _session,
+                                     @"Failed uploadTaskWithRequest for %@, %@, file %@", session,
                                      fetchRequest, bodyFileURL.path);
     } else if (self.bodyStreamProvider) {
-      newSessionTask = [_session uploadTaskWithStreamedRequest:fetchRequest];
+      newSessionTask = [session uploadTaskWithStreamedRequest:fetchRequest];
       GTMSESSION_ASSERT_DEBUG_OR_LOG(newSessionTask,
-                                     @"Failed uploadTaskWithStreamedRequest for %@, %@", _session,
+                                     @"Failed uploadTaskWithStreamedRequest for %@, %@", session,
                                      fetchRequest);
     } else {
       GTMSESSION_ASSERT_DEBUG_OR_LOG(bodyData != nil, @"Upload task needs body data, %@",
                                      fetchRequest);
-      newSessionTask = [_session uploadTaskWithRequest:fetchRequest
-                                              fromData:(NSData *_Nonnull)bodyData];
+      newSessionTask = [session uploadTaskWithRequest:fetchRequest
+                                             fromData:(NSData *_Nonnull)bodyData];
       GTMSESSION_ASSERT_DEBUG_OR_LOG(
-          newSessionTask, @"Failed uploadTaskWithRequest for %@, %@, body data %lu bytes", _session,
+          newSessionTask, @"Failed uploadTaskWithRequest for %@, %@, body data %lu bytes", session,
           fetchRequest, (unsigned long)bodyData.length);
     }
     needsDataAccumulator = YES;
   } else {
-    newSessionTask = [_session dataTaskWithRequest:fetchRequest];
+    newSessionTask = [session dataTaskWithRequest:fetchRequest];
     needsDataAccumulator = YES;
     GTMSESSION_ASSERT_DEBUG_OR_LOG(newSessionTask, @"Failed dataTaskWithRequest for %@, %@",
-                                   _session, fetchRequest);
+                                   session, fetchRequest);
   }
   self.sessionTask = newSessionTask;
 
