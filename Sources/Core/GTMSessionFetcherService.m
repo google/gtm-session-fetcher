@@ -38,6 +38,7 @@ static id<GTMUserAgentProvider> SharedStandardUserAgentProvider(void) {
 #if !GTMSESSION_BUILD_COMBINED_SOURCES
 @interface GTMSessionFetcher (ServiceMethods)
 - (void)serviceRestartingFetcher;
+- (BOOL)userStoppedFetching;
 @end
 #endif  // !GTMSESSION_BUILD_COMBINED_SOURCES
 
@@ -427,6 +428,16 @@ static id<GTMUserAgentProvider> SharedStandardUserAgentProvider(void) {
       return YES;
     }
 
+    // Save the host that serves as the key for this fetcher's array before releasing the lock
+    // (and before checking userStoppedFetching) so another thread restarting or stopping a
+    // delayed fetcher cannot observe a nil serviceHost, and a concurrent stopFetching cannot
+    // race past fetcherDidStop: and leave this fetcher stranded in the service arrays.
+    fetcher.serviceHost = host;
+    if (fetcher.userStoppedFetching) {
+      fetcher.serviceHost = nil;
+      return NO;
+    }
+
     BOOL shouldRunNow = (fetcher.usingBackgroundSession || _maxRunningFetchersPerHost == 0 ||
                          _maxRunningFetchersPerHost >
                              [[self class] numberOfNonBackgroundSessionFetchers:runningForHost]);
@@ -438,11 +449,6 @@ static id<GTMUserAgentProvider> SharedStandardUserAgentProvider(void) {
       shouldBeginResult = NO;
     }
   }  // @synchronized(self)
-
-  // We'll save the host that serves as the key for this fetcher's array
-  // to avoid any chance of the underlying request changing, stranding
-  // the fetcher in the wrong array
-  fetcher.serviceHost = host;
 
   return shouldBeginResult;
 }
@@ -529,6 +535,14 @@ static id<GTMUserAgentProvider> SharedStandardUserAgentProvider(void) {
   @synchronized(self) {
     GTMSessionMonitorSynchronized(self);
 
+    if (!fetcher.serviceHost) {
+      // Another thread already stopped this fetcher (or aborted queueing it before adding it).
+      return;
+    }
+    // Clear serviceHost while holding the lock so concurrent fetcherDidStop: calls are
+    // idempotent and a restarted/retried fetcher cannot race clearing it afterward.
+    fetcher.serviceHost = nil;
+
     // If a test is waiting for all fetchers to stop, it needs to wait for this one
     // to invoke its callbacks on the callback queue.
     [_stoppedFetchersToWaitFor addObject:fetcher];
@@ -578,10 +592,6 @@ static id<GTMUserAgentProvider> SharedStandardUserAgentProvider(void) {
   for (GTMSessionFetcher *nextFetcher in fetchersToStart) {
     [nextFetcher serviceRestartingFetcher];
   }
-
-  // The fetcher is no longer in the running or the delayed array,
-  // so remove its host and thread properties
-  fetcher.serviceHost = nil;
 }
 
 - (NSUInteger)numberOfFetchers {

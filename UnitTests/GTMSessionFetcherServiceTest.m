@@ -152,6 +152,27 @@ typedef void (^FetcherWillStartBlock)(GTMSessionFetcher *,
 
 @end
 
+// Test subclass that lets a test run a hook immediately after a fetcher is queued as delayed
+// in -fetcherShouldBeginFetching: and before returning NO to -[GTMSessionFetcher beginFetch...].
+@interface GTMSessionFetcherServiceDelayedHook : GTMSessionFetcherService
+@property(atomic, copy, nullable) void (^onFetcherDelayedBlock)(GTMSessionFetcher *fetcher);
+@end
+
+@implementation GTMSessionFetcherServiceDelayedHook
+
+- (BOOL)fetcherShouldBeginFetching:(GTMSessionFetcher *)fetcher {
+  BOOL shouldBegin = [super fetcherShouldBeginFetching:fetcher];
+  if (!shouldBegin) {
+    void (^block)(GTMSessionFetcher *) = self.onFetcherDelayedBlock;
+    if (block) {
+      block(fetcher);
+    }
+  }
+  return shouldBegin;
+}
+
+@end
+
 @interface GTMSessionFetcherService (GTMSessionFetcherServiceInternal)
 
 - (id)delegateDispatcherForFetcher:(GTMSessionFetcher *)fetcher;
@@ -2123,6 +2144,151 @@ static bool IsCurrentProcessBeingDebugged(void) {
   [(TestAuthorizer *)fetcher1.authorizer unblock];
 
   [self waitForExpectationsWithTimeout:_timeoutInterval handler:nil];
+}
+
+- (void)testDeferredFetcherDoesNotClearSharedSessionOfRestartedFetcher {
+  // No test server needed.
+  _testServer = nil;
+  _isServerRunning = NO;
+
+  GTMSessionFetcherServiceDelayedHook *service =
+      [[GTMSessionFetcherServiceDelayedHook alloc] init];
+  service.maxRunningFetchersPerHost = 1;
+  service.reuseSession = YES;
+  service.userAgentProvider =
+      [[GTMUserAgentStringProvider alloc] initWithUserAgentString:@"DeferredSessionRaceTest"];
+
+  XCTestExpectation *blockerStartedExpectation =
+      [self expectationWithDescription:@"Blocker fetcher started"];
+  GTMSessionFetcher *blockerFetcher =
+      [service fetcherWithURLString:@"https://example.invalid/blocker"];
+  blockerFetcher.testBlock =
+      ^(GTMSessionFetcher *fetcherToTest, GTMSessionFetcherTestResponse testResponse) {
+        [blockerStartedExpectation fulfill];
+      };
+  [blockerFetcher beginFetchWithCompletionHandler:^(NSData *data, NSError *error){
+  }];
+  [self waitForExpectations:@[ blockerStartedExpectation ] timeout:_timeoutInterval];
+
+  NSURLSession *sharedSession = service.session;
+  XCTAssertNotNil(sharedSession);
+
+  dispatch_semaphore_t delayedRestartedSem = dispatch_semaphore_create(0);
+  dispatch_semaphore_t allowDelayedFinishSem = dispatch_semaphore_create(0);
+
+  GTMSessionFetcher *delayedFetcher =
+      [service fetcherWithURLString:@"https://example.invalid/delayed"];
+  delayedFetcher.testBlock =
+      ^(GTMSessionFetcher *fetcherToTest, GTMSessionFetcherTestResponse testResponse) {
+        dispatch_semaphore_signal(delayedRestartedSem);
+        dispatch_semaphore_wait(allowDelayedFinishSem,
+                                dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+        NSHTTPURLResponse *okResponse =
+            [[NSHTTPURLResponse alloc] initWithURL:fetcherToTest.request.URL
+                                        statusCode:200
+                                       HTTPVersion:@"HTTP/1.1"
+                                      headerFields:nil];
+        testResponse(okResponse, [@"ok" dataUsingEncoding:NSUTF8StringEncoding], nil);
+      };
+
+  // Simulate another thread completing/stopping blockerFetcher and restarting delayedFetcher
+  // right after fetcherShouldBeginFetching: queues delayedFetcher and before it returns NO.
+  service.onFetcherDelayedBlock = ^(GTMSessionFetcher *queuedFetcher) {
+    XCTAssertEqual(queuedFetcher, delayedFetcher);
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+      [blockerFetcher stopFetching];
+    });
+    intptr_t waitResult = dispatch_semaphore_wait(
+        delayedRestartedSem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    XCTAssertEqual(waitResult, 0, @"Timed out waiting for delayed fetcher to restart");
+  };
+
+  XCTestExpectation *delayedCompletedExpectation =
+      [self expectationWithDescription:@"Delayed fetcher completed"];
+  [delayedFetcher beginFetchWithCompletionHandler:^(NSData *data, NSError *error) {
+    XCTAssertEqualObjects(data, [@"ok" dataUsingEncoding:NSUTF8StringEncoding]);
+    XCTAssertNil(error);
+    [delayedCompletedExpectation fulfill];
+  }];
+
+  // At this point delayedFetcher is already running on the shared session while beginFetch on
+  // the original thread just returned from the delayed path. It must NOT have wiped out
+  // delayedFetcher.session.
+  XCTAssertEqual(delayedFetcher.session, sharedSession);
+
+  dispatch_semaphore_signal(allowDelayedFinishSem);
+  [self waitForExpectations:@[ delayedCompletedExpectation ] timeout:_timeoutInterval];
+  XCTAssertEqual([service numberOfFetchers], (NSUInteger)0);
+}
+
+- (void)testDelayedFetcherWithReuseSessionNODoesNotLeakSession {
+  if (!_isServerRunning) return;
+
+  GTMSessionFetcherService *service = [[GTMSessionFetcherService alloc] init];
+  service.reuseSession = NO;
+  service.allowLocalhostRequest = YES;
+  service.maxRunningFetchersPerHost = 1;
+  service.userAgentProvider =
+      [[GTMUserAgentStringProvider alloc] initWithUserAgentString:@"NoReuseLeakTest"];
+
+  NSURL *validFileURL = [_testServer localURLForFile:kValidFileName];
+
+  XCTestExpectation *blockerStartedExpectation =
+      [self expectationWithDescription:@"Blocker fetcher started"];
+  GTMSessionFetcher *blockerFetcher = [service fetcherWithURL:validFileURL];
+  blockerFetcher.testBlock =
+      ^(GTMSessionFetcher *fetcherToTest, GTMSessionFetcherTestResponse testResponse) {
+        [blockerStartedExpectation fulfill];
+      };
+  [blockerFetcher beginFetchWithCompletionHandler:^(NSData *data, NSError *error){
+  }];
+  [self waitForExpectations:@[ blockerStartedExpectation ] timeout:_timeoutInterval];
+
+  __block NSUInteger delayedConfigBlockCalls = 0;
+  __weak GTMSessionFetcher *weakDelayedFetcher = nil;
+  XCTestExpectation *delayedCompletedExpectation =
+      [self expectationWithDescription:@"Delayed fetcher completed"];
+  @autoreleasepool {
+    GTMSessionFetcher *delayedFetcher = [service fetcherWithURL:validFileURL];
+    weakDelayedFetcher = delayedFetcher;
+    delayedFetcher.configurationBlock =
+        ^(GTMSessionFetcher *configFetcher, NSURLSessionConfiguration *config) {
+          ++delayedConfigBlockCalls;
+        };
+    [delayedFetcher beginFetchWithCompletionHandler:^(NSData *data, NSError *error) {
+      XCTAssertNotNil(data);
+      XCTAssertNil(error);
+      [delayedCompletedExpectation fulfill];
+    }];
+    // While delayed, no non-shared session should have been created (or leaked).
+    XCTAssertNil(delayedFetcher.session);
+    XCTAssertEqual(delayedConfigBlockCalls, (NSUInteger)0);
+  }
+
+  @autoreleasepool {
+    [blockerFetcher stopFetching];
+    [self waitForExpectations:@[ delayedCompletedExpectation ] timeout:_timeoutInterval];
+    [service.sessionDelegateQueue waitUntilAllOperationsAreFinished];
+  }
+
+  // Only one non-shared session should have been created (when restarted, not while delayed).
+  XCTAssertEqual(delayedConfigBlockCalls, (NSUInteger)1);
+
+  // Wait briefly for NSURLSession invalidation callback to release its delegate (the fetcher).
+  // Wrap both the weak check and the run-loop spin in @autoreleasepool so autoreleased
+  // NSNotifications and objc_loadWeak don't keep delayedFetcher alive in the test's outer pool.
+  BOOL deallocated = NO;
+  NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5.0];
+  while ([deadline timeIntervalSinceNow] > 0) {
+    @autoreleasepool {
+      if (weakDelayedFetcher == nil) {
+        deallocated = YES;
+        break;
+      }
+      [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+  }
+  XCTAssertTrue(deallocated, @"Delayed fetcher leaked via uninvalidated non-shared session");
 }
 
 @end
