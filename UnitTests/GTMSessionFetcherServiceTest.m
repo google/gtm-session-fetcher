@@ -67,6 +67,8 @@ typedef void (^FetcherWillStartBlock)(GTMSessionFetcher *,
 @property(nonatomic, readonly) BOOL synchronous;
 @property(nonatomic, readonly, nullable) NSData *fetchedData;
 @property(nonatomic, readonly, nullable) NSError *fetchError;
+@property(nonatomic, copy, nullable) void (^fetcherDidFinishBlock)
+    (GTMSessionFetcher *, NSData *_Nullable, NSError *_Nullable);
 
 - (instancetype)init NS_UNAVAILABLE;
 - (instancetype)initWithHeaders:(NSDictionary<NSString *, NSString *> *)headersToAdd;
@@ -141,6 +143,9 @@ typedef void (^FetcherWillStartBlock)(GTMSessionFetcher *,
        completionHandler:(void (^)(void))handler {
   _fetchedData = [data copy];
   _fetchError = error;
+  if (self.fetcherDidFinishBlock) {
+    self.fetcherDidFinishBlock(fetcher, data, error);
+  }
   if (self.synchronous) {
     handler();
   } else {
@@ -2030,6 +2035,242 @@ static bool IsCurrentProcessBeingDebugged(void) {
   WAIT_FOR_START_STOP_NOTIFICATION_EXPECTATIONS();
 
   XCTAssertNotNil(collectedMetrics);
+}
+
+- (void)testDelayedFetchersWithSynchronouslyFailingAuthorizerDoNotOverflowStack {
+  // No test server needed.
+  _testServer = nil;
+  _isServerRunning = NO;
+
+  GTMSessionFetcherService *service = [[GTMSessionFetcherService alloc] init];
+  service.maxRunningFetchersPerHost = 1;
+  service.userAgentProvider =
+      [[GTMUserAgentStringProvider alloc] initWithUserAgentString:@"SyncAuthStackTest"];
+
+  // Hold the single slot open so the queued fetchers pile into _delayedFetchersByHost.
+  XCTestExpectation *blockerStartedExpectation =
+      [self expectationWithDescription:@"Blocker fetcher started"];
+  __block GTMSessionFetcherTestResponse blockerTestResponse = nil;
+  GTMSessionFetcher *blockerFetcher = [service fetcherWithURLString:@"https://example.invalid/0"];
+  blockerFetcher.testBlock =
+      ^(GTMSessionFetcher *fetcherToTest, GTMSessionFetcherTestResponse testResponse) {
+        blockerTestResponse = [testResponse copy];
+        [blockerStartedExpectation fulfill];
+      };
+  XCTestExpectation *blockerCompletedExpectation =
+      [self expectationWithDescription:@"Blocker fetcher completed"];
+  [blockerFetcher beginFetchWithCompletionHandler:^(NSData *data, NSError *error) {
+    [blockerCompletedExpectation fulfill];
+  }];
+  [self waitForExpectations:@[ blockerStartedExpectation ] timeout:_timeoutInterval];
+
+  TestAuthorizer *failingAuthorizer = [TestAuthorizer syncAuthorizer];
+  failingAuthorizer.willFailWithError = YES;
+
+  const NSUInteger kQueuedFetcherCount = 1000;
+  XCTestExpectation *allFailedExpectation =
+      [self expectationWithDescription:@"All delayed fetchers failed"];
+  allFailedExpectation.expectedFulfillmentCount = kQueuedFetcherCount;
+  allFailedExpectation.assertForOverFulfill = YES;
+
+  for (NSUInteger i = 1; i <= kQueuedFetcherCount; ++i) {
+    NSString *urlString = [NSString stringWithFormat:@"https://example.invalid/%lu",
+                                                     (unsigned long)i];
+    GTMSessionFetcher *fetcher = [service fetcherWithURLString:urlString];
+    fetcher.authorizer = failingAuthorizer;
+    [fetcher beginFetchWithCompletionHandler:^(NSData *data, NSError *error) {
+      XCTAssertNil(data);
+      XCTAssertEqualObjects(error.domain, NSURLErrorDomain);
+      XCTAssertEqual(error.code, NSURLErrorNotConnectedToInternet);
+      [allFailedExpectation fulfill];
+    }];
+  }
+
+  XCTAssertEqual([service numberOfRunningFetchers], (NSUInteger)1);
+  XCTAssertEqual([service numberOfDelayedFetchers], kQueuedFetcherCount);
+
+  // Finish the blocker on the background sessionDelegateQueue so the backlog drains there
+  // (where the 512 KB thread stack would overflow under synchronous recursion).
+  NSHTTPURLResponse *okResponse =
+      [[NSHTTPURLResponse alloc] initWithURL:blockerFetcher.request.URL
+                                  statusCode:200
+                                 HTTPVersion:@"HTTP/1.1"
+                                headerFields:nil];
+  blockerTestResponse(okResponse, [@"ok" dataUsingEncoding:NSUTF8StringEncoding], nil);
+
+  [self waitForExpectations:@[ blockerCompletedExpectation, allFailedExpectation ]
+                    timeout:_timeoutInterval];
+  [service.sessionDelegateQueue waitUntilAllOperationsAreFinished];
+  XCTAssertEqual([service numberOfFetchers], (NSUInteger)0);
+}
+
+- (void)testDelayedFetchersWithSynchronouslyFailingDecoratorDoNotOverflowStack {
+  // No test server needed.
+  _testServer = nil;
+  _isServerRunning = NO;
+
+  GTMSessionFetcherService *service = [[GTMSessionFetcherService alloc] init];
+  service.maxRunningFetchersPerHost = 1;
+  service.userAgentProvider =
+      [[GTMUserAgentStringProvider alloc] initWithUserAgentString:@"SyncDecoratorStackTest"];
+
+  NSError *decoratorError = [NSError errorWithDomain:@"SyncDecoratorTestDomain"
+                                                code:42
+                                            userInfo:nil];
+  __block BOOL shouldFailDecorator = NO;
+  NS_VALID_UNTIL_END_OF_SCOPE GTMSessionFetcherTestDecorator *decorator =
+      [[GTMSessionFetcherTestDecorator alloc]
+          initWithFetcherWillStartBlock:^(
+              GTMSessionFetcher *fetcher,
+              GTMFetcherDecoratorFetcherWillStartCompletionHandler completion) {
+            if (shouldFailDecorator) {
+              completion(/*request=*/nil, decoratorError);
+            } else {
+              completion(/*request=*/nil, /*error=*/nil);
+            }
+          }
+                            synchronous:YES];
+  [service addDecorator:decorator];
+
+  XCTestExpectation *blockerStartedExpectation =
+      [self expectationWithDescription:@"Blocker fetcher started"];
+  __block GTMSessionFetcherTestResponse blockerTestResponse = nil;
+  GTMSessionFetcher *blockerFetcher = [service fetcherWithURLString:@"https://example.invalid/0"];
+  blockerFetcher.testBlock =
+      ^(GTMSessionFetcher *fetcherToTest, GTMSessionFetcherTestResponse testResponse) {
+        blockerTestResponse = [testResponse copy];
+        [blockerStartedExpectation fulfill];
+      };
+  XCTestExpectation *blockerCompletedExpectation =
+      [self expectationWithDescription:@"Blocker fetcher completed"];
+  [blockerFetcher beginFetchWithCompletionHandler:^(NSData *data, NSError *error) {
+    [blockerCompletedExpectation fulfill];
+  }];
+  [self waitForExpectations:@[ blockerStartedExpectation ] timeout:_timeoutInterval];
+
+  shouldFailDecorator = YES;
+
+  const NSUInteger kQueuedFetcherCount = 1000;
+  XCTestExpectation *allFailedExpectation =
+      [self expectationWithDescription:@"All delayed fetchers failed"];
+  allFailedExpectation.expectedFulfillmentCount = kQueuedFetcherCount;
+  allFailedExpectation.assertForOverFulfill = YES;
+
+  for (NSUInteger i = 1; i <= kQueuedFetcherCount; ++i) {
+    NSString *urlString = [NSString stringWithFormat:@"https://example.invalid/%lu",
+                                                     (unsigned long)i];
+    GTMSessionFetcher *fetcher = [service fetcherWithURLString:urlString];
+    [fetcher beginFetchWithCompletionHandler:^(NSData *data, NSError *error) {
+      XCTAssertNil(data);
+      XCTAssertEqualObjects(error, decoratorError);
+      [allFailedExpectation fulfill];
+    }];
+  }
+
+  XCTAssertEqual([service numberOfRunningFetchers], (NSUInteger)1);
+  XCTAssertEqual([service numberOfDelayedFetchers], kQueuedFetcherCount);
+
+  NSHTTPURLResponse *okResponse =
+      [[NSHTTPURLResponse alloc] initWithURL:blockerFetcher.request.URL
+                                  statusCode:200
+                                 HTTPVersion:@"HTTP/1.1"
+                                headerFields:nil];
+  blockerTestResponse(okResponse, [@"ok" dataUsingEncoding:NSUTF8StringEncoding], nil);
+
+  [self waitForExpectations:@[ blockerCompletedExpectation, allFailedExpectation ]
+                    timeout:_timeoutInterval];
+  [service.sessionDelegateQueue waitUntilAllOperationsAreFinished];
+  XCTAssertEqual([service numberOfFetchers], (NSUInteger)0);
+}
+
+- (void)testStopDelayedFetcherWhileAsyncRestartIsPendingInvokesCompletionOnce {
+  // No test server needed.
+  _testServer = nil;
+  _isServerRunning = NO;
+
+  GTMSessionFetcherService *service = [[GTMSessionFetcherService alloc] init];
+  service.maxRunningFetchersPerHost = 1;
+  service.stopFetchingTriggersCompletionHandler = YES;
+  service.userAgentProvider =
+      [[GTMUserAgentStringProvider alloc] initWithUserAgentString:@"PendingRestartStopTest"];
+
+  __block NSUInteger delayedWillStartCount = 0;
+  __block NSUInteger delayedDidFinishCount = 0;
+  __block GTMSessionFetcher *delayedFetcher = nil;
+  NS_VALID_UNTIL_END_OF_SCOPE GTMSessionFetcherTestDecorator *decorator =
+      [[GTMSessionFetcherTestDecorator alloc]
+          initWithFetcherWillStartBlock:^(
+              GTMSessionFetcher *fetcher,
+              GTMFetcherDecoratorFetcherWillStartCompletionHandler completion) {
+            if (fetcher == delayedFetcher) {
+              ++delayedWillStartCount;
+            }
+            completion(/*request=*/nil, /*error=*/nil);
+          }
+                            synchronous:YES];
+  decorator.fetcherDidFinishBlock =
+      ^(GTMSessionFetcher *fetcher, NSData *data, NSError *error) {
+        if (fetcher == delayedFetcher) {
+          ++delayedDidFinishCount;
+        }
+      };
+  [service addDecorator:decorator];
+
+  __block NSUInteger delayedCompletionCount = 0;
+
+  XCTestExpectation *blockerStartedExpectation =
+      [self expectationWithDescription:@"Blocker fetcher started"];
+  GTMSessionFetcher *blockerFetcher =
+      [service fetcherWithURLString:@"https://example.invalid/blocker"];
+  blockerFetcher.testBlock =
+      ^(GTMSessionFetcher *fetcherToTest, GTMSessionFetcherTestResponse testResponse) {
+        [blockerStartedExpectation fulfill];
+      };
+  [blockerFetcher beginFetchWithCompletionHandler:^(NSData *data, NSError *error){
+  }];
+  [self waitForExpectations:@[ blockerStartedExpectation ] timeout:_timeoutInterval];
+
+  delayedFetcher = [service fetcherWithURLString:@"https://example.invalid/delayed"];
+  XCTestExpectation *delayedCompletionExpectation =
+      [self expectationWithDescription:@"Delayed fetcher completion called once"];
+  delayedCompletionExpectation.expectedFulfillmentCount = 1;
+  delayedCompletionExpectation.assertForOverFulfill = YES;
+  [delayedFetcher beginFetchWithCompletionHandler:^(NSData *data, NSError *error) {
+    ++delayedCompletionCount;
+    XCTAssertNil(data);
+    XCTAssertEqualObjects(error.domain, kGTMSessionFetcherErrorDomain);
+    XCTAssertEqual(error.code, GTMSessionFetcherErrorUserCancelled);
+    [delayedCompletionExpectation fulfill];
+  }];
+
+  XCTAssertEqual([service numberOfDelayedFetchers], (NSUInteger)1);
+
+  // Suspend the delegate queue so stopping blockerFetcher moves delayedFetcher to running and
+  // queues its async serviceRestartingFetcher operation without executing it yet.
+  service.sessionDelegateQueue.suspended = YES;
+  [blockerFetcher stopFetching];
+
+  // Stop delayedFetcher while its restart operation is still pending on sessionDelegateQueue.
+  [delayedFetcher stopFetching];
+
+  // Resume sessionDelegateQueue and ensure the queued restart operation is a clean no-op.
+  service.sessionDelegateQueue.suspended = NO;
+  [service.sessionDelegateQueue waitUntilAllOperationsAreFinished];
+
+  [self waitForExpectations:@[ delayedCompletionExpectation ] timeout:_timeoutInterval];
+
+  // Drain the main callback queue once more to catch any duplicate completion dispatch.
+  XCTestExpectation *drainMainExpectation =
+      [self expectationWithDescription:@"Main queue drained"];
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [drainMainExpectation fulfill];
+  });
+  [self waitForExpectations:@[ drainMainExpectation ] timeout:_timeoutInterval];
+
+  XCTAssertEqual(delayedCompletionCount, (NSUInteger)1);
+  XCTAssertEqual(delayedWillStartCount, (NSUInteger)0);
+  XCTAssertEqual(delayedDidFinishCount, (NSUInteger)1);
+  XCTAssertEqual([service numberOfFetchers], (NSUInteger)0);
 }
 
 - (void)testFetcherUsesStopFetchingTriggersCompletionHandlerFromFetcherService {

@@ -588,9 +588,16 @@ static id<GTMUserAgentProvider> SharedStandardUserAgentProvider(void) {
     }
   }  // @synchronized(self)
 
-  // Start fetchers outside of the synchronized block to avoid a deadlock.
-  for (GTMSessionFetcher *nextFetcher in fetchersToStart) {
-    [nextFetcher serviceRestartingFetcher];
+  // Start fetchers asynchronously on the service's serial delegate queue outside of the
+  // synchronized block to avoid deadlocks and unbounded recursion when restarted fetchers fail
+  // synchronously (e.g., an authorizer or decorator failing synchronously for a large backlog).
+  if (fetchersToStart.count > 0) {
+    NSOperationQueue *delegateQueue = self.sessionDelegateQueue ?: [NSOperationQueue mainQueue];
+    for (GTMSessionFetcher *nextFetcher in fetchersToStart) {
+      [delegateQueue addOperationWithBlock:^{
+        [nextFetcher serviceRestartingFetcher];
+      }];
+    }
   }
 }
 

@@ -653,10 +653,21 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
 // This is a private callback from the service to restart the fetcher after it was delayed
 // due to the per host throttling.
 - (void)serviceRestartingFetcher {
-  // Reset the starting state since the fetch is getting restarted.
+  // Transition out of the delayed state since the fetch is getting restarted.
+  BOOL stopped = NO;
   @synchronized(self) {
     GTMSessionMonitorSynchronized(self);
-    _startingState = kStartingStateNone;
+    // If `stopFetching` was called while delayed (or while this restart was queued), do nothing
+    // beyond ensuring the service drops this fetcher, since any needed callback/cleanup already
+    // happened.
+    stopped = _userStoppedFetching;
+    if (!stopped) {
+      _startingState = kStartingStateStartingUp;
+    }
+  }
+  if (stopped) {
+    [self.service fetcherDidStop:self];
+    return;
   }
   [self beginFetchMayDelay:NO mayAuthorize:YES mayDecorate:YES];
 }
