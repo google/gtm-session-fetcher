@@ -44,6 +44,74 @@
 
 @interface GTMSessionUploadFetcher (Private)
 @property(atomic, readonly) NSTimer *uploadRetryTimer;
+- (void)destroyChunkFetcher;
+- (NSFileManager *)uploadCleanupFileManager;
+@end
+
+@interface RecordingCleanupFileManager : NSFileManager
+@property(atomic, readonly) NSArray *removedURLs;
+@property(atomic, readonly) NSUInteger nilRemovalCount;
+@end
+
+@implementation RecordingCleanupFileManager {
+  NSMutableArray *_removedURLs;
+  NSUInteger _nilRemovalCount;
+}
+
+- (instancetype)init {
+  self = [super init];
+  if (self) {
+    _removedURLs = [[NSMutableArray alloc] init];
+  }
+  return self;
+}
+
+- (NSArray *)removedURLs {
+  @synchronized(self) {
+    return [_removedURLs copy];
+  }
+}
+
+- (NSUInteger)nilRemovalCount {
+  @synchronized(self) {
+    return _nilRemovalCount;
+  }
+}
+
+- (BOOL)removeItemAtURL:(NSURL *)URL error:(NSError *__autoreleasing *)error {
+  id maybeURL = URL;
+  @synchronized(self) {
+    if (maybeURL == nil) {
+      _nilRemovalCount += 1;
+      [_removedURLs addObject:[NSNull null]];
+    } else {
+      [_removedURLs addObject:maybeURL];
+    }
+  }
+  return [super removeItemAtURL:URL error:error];
+}
+
+@end
+
+@interface RecordingCleanupUploadFetcher : GTMSessionUploadFetcher
+@property(atomic, strong) RecordingCleanupFileManager *recordingFileManager;
+@end
+
+@implementation RecordingCleanupUploadFetcher
+
+- (instancetype)initWithRequest:(NSURLRequest *)request
+                  configuration:(NSURLSessionConfiguration *)configuration {
+  self = [super initWithRequest:request configuration:configuration];
+  if (self) {
+    _recordingFileManager = [[RecordingCleanupFileManager alloc] init];
+  }
+  return self;
+}
+
+- (NSFileManager *)uploadCleanupFileManager {
+  return self.recordingFileManager ?: [super uploadCleanupFileManager];
+}
+
 @end
 
 @interface GTMSessionFetcherChunkedUploadTest : GTMSessionFetcherBaseTest
@@ -2110,6 +2178,233 @@ static void TestProgressBlock(GTMSessionUploadFetcher *fetcher, int64_t bytesSen
   XCTAssertEqual(fnctr.retryDelayStarted, 0);
   XCTAssertEqual(fnctr.retryDelayStopped, 0);
   XCTAssertEqual(fnctr.uploadLocationObtained, 1);
+}
+
+#pragma mark - Chunk Cleanup Tests
+
+- (void)testDestroyChunkFetcherWithNilChunkFetcherDoesNotRemoveFile {
+  NSURLRequest *request = [self validUploadFileRequest];
+
+  // Verify the default implementation returns the shared default file manager.
+  GTMSessionUploadFetcher *defaultFetcher =
+      [GTMSessionUploadFetcher uploadFetcherWithRequest:request
+                                         uploadMIMEType:@"text/plain"
+                                              chunkSize:75000
+                                         fetcherService:_service];
+  XCTAssertEqualObjects([defaultFetcher uploadCleanupFileManager], [NSFileManager defaultManager]);
+
+  // _chunkFetcher == nil and uploadFileURL == nil.
+  RecordingCleanupUploadFetcher *fetcherWithoutFile =
+      [RecordingCleanupUploadFetcher uploadFetcherWithRequest:request
+                                               uploadMIMEType:@"text/plain"
+                                                    chunkSize:75000
+                                               fetcherService:_service];
+  XCTAssertNil(fetcherWithoutFile.chunkFetcher);
+  [fetcherWithoutFile destroyChunkFetcher];
+  XCTAssertNil(fetcherWithoutFile.chunkFetcher);
+  XCTAssertEqual(fetcherWithoutFile.recordingFileManager.removedURLs.count, (NSUInteger)0);
+  XCTAssertEqual(fetcherWithoutFile.recordingFileManager.nilRemovalCount, (NSUInteger)0);
+
+  // _chunkFetcher == nil and uploadFileURL != nil.
+  NSURL *uploadFileURL =
+      [self fileToUploadURLWithData:[@"payload" dataUsingEncoding:NSUTF8StringEncoding]
+                           baseName:NSStringFromSelector(_cmd)];
+  RecordingCleanupUploadFetcher *fetcherWithFile =
+      [RecordingCleanupUploadFetcher uploadFetcherWithRequest:request
+                                               uploadMIMEType:@"text/plain"
+                                                    chunkSize:75000
+                                               fetcherService:_service];
+  fetcherWithFile.uploadFileURL = uploadFileURL;
+  XCTAssertNil(fetcherWithFile.chunkFetcher);
+  [fetcherWithFile destroyChunkFetcher];
+  XCTAssertNil(fetcherWithFile.chunkFetcher);
+  XCTAssertEqual(fetcherWithFile.recordingFileManager.removedURLs.count, (NSUInteger)0);
+  XCTAssertEqual(fetcherWithFile.recordingFileManager.nilRemovalCount, (NSUInteger)0);
+  XCTAssertTrue([[NSFileManager defaultManager] fileExistsAtPath:uploadFileURL.path]);
+
+  [self removeTemporaryFileURL:uploadFileURL];
+}
+
+- (void)testDestroyChunkFetcherWithNilBodyFileURLDoesNotRemoveFile {
+  NSURLRequest *request = [self validUploadFileRequest];
+  NSData *chunkBodyData = [@"chunk" dataUsingEncoding:NSUTF8StringEncoding];
+
+  // _chunkFetcher != nil with bodyFileURL == nil (uploadData).
+  RecordingCleanupUploadFetcher *dataFetcher =
+      [RecordingCleanupUploadFetcher uploadFetcherWithRequest:request
+                                               uploadMIMEType:@"text/plain"
+                                                    chunkSize:75000
+                                               fetcherService:_service];
+  dataFetcher.uploadData = chunkBodyData;
+  GTMSessionFetcher *dataChunkFetcher =
+      [GTMSessionFetcher fetcherWithURLString:@"https://example.com/upload"];
+  dataChunkFetcher.bodyData = chunkBodyData;
+  XCTAssertNil(dataChunkFetcher.bodyFileURL);
+  dataFetcher.chunkFetcher = dataChunkFetcher;
+  [dataFetcher destroyChunkFetcher];
+  XCTAssertNil(dataFetcher.chunkFetcher);
+  XCTAssertEqual(dataFetcher.recordingFileManager.removedURLs.count, (NSUInteger)0);
+  XCTAssertEqual(dataFetcher.recordingFileManager.nilRemovalCount, (NSUInteger)0);
+
+  // _chunkFetcher != nil with bodyFileURL == nil and uploadFileURL != nil (bodyData fallback).
+  NSURL *uploadFileURL =
+      [self fileToUploadURLWithData:[@"payload" dataUsingEncoding:NSUTF8StringEncoding]
+                           baseName:NSStringFromSelector(_cmd)];
+  RecordingCleanupUploadFetcher *fallbackFetcher =
+      [RecordingCleanupUploadFetcher uploadFetcherWithRequest:request
+                                               uploadMIMEType:@"text/plain"
+                                                    chunkSize:75000
+                                               fetcherService:_service];
+  fallbackFetcher.uploadFileURL = uploadFileURL;
+  GTMSessionFetcher *fallbackChunkFetcher =
+      [GTMSessionFetcher fetcherWithURLString:@"https://example.com/upload"];
+  fallbackChunkFetcher.bodyData = chunkBodyData;
+  XCTAssertNil(fallbackChunkFetcher.bodyFileURL);
+  fallbackFetcher.chunkFetcher = fallbackChunkFetcher;
+  [fallbackFetcher destroyChunkFetcher];
+  XCTAssertNil(fallbackFetcher.chunkFetcher);
+  XCTAssertEqual(fallbackFetcher.recordingFileManager.removedURLs.count, (NSUInteger)0);
+  XCTAssertEqual(fallbackFetcher.recordingFileManager.nilRemovalCount, (NSUInteger)0);
+  XCTAssertTrue([[NSFileManager defaultManager] fileExistsAtPath:uploadFileURL.path]);
+
+  [self removeTemporaryFileURL:uploadFileURL];
+
+  // End-to-end chunked uploadData fetch exercises destroyChunkFetcher with bodyFileURL == nil.
+  if (!_isServerRunning) return;
+
+  CREATE_START_STOP_NOTIFICATION_EXPECTATIONS(4, 4);
+  RecordingCleanupUploadFetcher *uploadDataFetcher =
+      [RecordingCleanupUploadFetcher uploadFetcherWithRequest:request
+                                               uploadMIMEType:@"text/plain"
+                                                    chunkSize:75000
+                                               fetcherService:_service];
+  uploadDataFetcher.uploadData = [self bigUploadData];
+  uploadDataFetcher.useBackgroundSession = NO;
+  uploadDataFetcher.allowLocalhostRequest = YES;
+
+  XCTestExpectation *expectation = [self expectationWithDescription:@"completion handler"];
+  [uploadDataFetcher beginFetchWithCompletionHandler:^(NSData *data, NSError *error) {
+    XCTAssertEqualObjects(data, [self gettysburgAddress]);
+    XCTAssertNil(error);
+    XCTAssertEqual(uploadDataFetcher.statusCode, (NSInteger)200);
+    [expectation fulfill];
+  }];
+  [self waitForExpectationsWithTimeout:_timeoutInterval handler:nil];
+  [self assertCallbacksReleasedForFetcher:uploadDataFetcher];
+
+  WAIT_FOR_START_STOP_NOTIFICATION_EXPECTATIONS();
+
+  XCTAssertNil(uploadDataFetcher.chunkFetcher);
+  XCTAssertEqual(uploadDataFetcher.recordingFileManager.removedURLs.count, (NSUInteger)0);
+  XCTAssertEqual(uploadDataFetcher.recordingFileManager.nilRemovalCount, (NSUInteger)0);
+}
+
+- (void)testBigFileURLQueryFinalUploadFetchDoesNotAttemptNilRemoval {
+  CREATE_START_STOP_NOTIFICATION_EXPECTATIONS(1, 1);
+
+  NSURL *bigFileURL = [self bigFileToUploadURLWithBaseName:NSStringFromSelector(_cmd)];
+  NSString *filename = @"gettysburgaddress.txt.upload?queryStatus=final";
+  NSURL *uploadLocationURL = [_testServer localURLForFile:filename];
+
+  RecordingCleanupUploadFetcher *fetcher =
+      [RecordingCleanupUploadFetcher uploadFetcherWithLocation:uploadLocationURL
+                                                uploadMIMEType:@"text/plain"
+                                                     chunkSize:5000
+                                                fetcherService:_service];
+  fetcher.uploadFileURL = bigFileURL;
+  fetcher.useBackgroundSession = NO;
+  fetcher.allowLocalhostRequest = YES;
+
+  XCTestExpectation *expectation = [self expectationWithDescription:@"completion handler"];
+  [fetcher beginFetchWithCompletionHandler:^(NSData *data, NSError *error) {
+    XCTAssertEqualObjects(data, [self gettysburgAddress]);
+    XCTAssertNil(error);
+    [expectation fulfill];
+  }];
+  [self waitForExpectationsWithTimeout:_timeoutInterval handler:nil];
+  [self assertCallbacksReleasedForFetcher:fetcher];
+
+  WAIT_FOR_START_STOP_NOTIFICATION_EXPECTATIONS();
+
+  XCTAssertEqual(fetcher.recordingFileManager.removedURLs.count, (NSUInteger)0);
+  XCTAssertEqual(fetcher.recordingFileManager.nilRemovalCount, (NSUInteger)0);
+  XCTAssertTrue([[NSFileManager defaultManager] fileExistsAtPath:bigFileURL.path]);
+
+  [self removeTemporaryFileURL:bigFileURL];
+}
+
+- (void)testBigFileURLSingleChunkedUploadFetchDoesNotRemoveSourceFile {
+  CREATE_START_STOP_NOTIFICATION_EXPECTATIONS(2, 2);
+
+  NSURL *bigFileURL = [self bigFileToUploadURLWithBaseName:NSStringFromSelector(_cmd)];
+  NSURLRequest *request = [self validUploadFileRequest];
+  RecordingCleanupUploadFetcher *fetcher = [RecordingCleanupUploadFetcher
+      uploadFetcherWithRequest:request
+                uploadMIMEType:@"text/plain"
+                     chunkSize:kGTMSessionUploadFetcherStandardChunkSize
+                fetcherService:_service];
+  fetcher.uploadFileURL = bigFileURL;
+  fetcher.useBackgroundSession = NO;
+  fetcher.allowLocalhostRequest = YES;
+
+  XCTestExpectation *expectation = [self expectationWithDescription:@"completion handler"];
+  [fetcher beginFetchWithCompletionHandler:^(NSData *data, NSError *error) {
+    XCTAssertEqualObjects(data, [self gettysburgAddress]);
+    XCTAssertNil(error);
+    XCTAssertEqual(fetcher.statusCode, (NSInteger)200);
+    [expectation fulfill];
+  }];
+  [self waitForExpectationsWithTimeout:_timeoutInterval handler:nil];
+  [self assertCallbacksReleasedForFetcher:fetcher];
+
+  WAIT_FOR_START_STOP_NOTIFICATION_EXPECTATIONS();
+
+  XCTAssertEqual(fetcher.recordingFileManager.removedURLs.count, (NSUInteger)0);
+  XCTAssertEqual(fetcher.recordingFileManager.nilRemovalCount, (NSUInteger)0);
+  XCTAssertTrue([[NSFileManager defaultManager] fileExistsAtPath:bigFileURL.path]);
+
+  [self removeTemporaryFileURL:bigFileURL];
+}
+
+- (void)testBigFileURLMultiChunkUploadFetchRemovesTemporaryChunkFilesOnly {
+  CREATE_START_STOP_NOTIFICATION_EXPECTATIONS(4, 4);
+
+  NSURL *bigFileURL = [self bigFileToUploadURLWithBaseName:NSStringFromSelector(_cmd)];
+  NSURLRequest *request = [self validUploadFileRequest];
+  RecordingCleanupUploadFetcher *fetcher =
+      [RecordingCleanupUploadFetcher uploadFetcherWithRequest:request
+                                               uploadMIMEType:@"text/plain"
+                                                    chunkSize:75000
+                                               fetcherService:_service];
+  fetcher.uploadFileURL = bigFileURL;
+  fetcher.useBackgroundSession = NO;
+  fetcher.allowLocalhostRequest = YES;
+
+  XCTestExpectation *expectation = [self expectationWithDescription:@"completion handler"];
+  [fetcher beginFetchWithCompletionHandler:^(NSData *data, NSError *error) {
+    XCTAssertEqualObjects(data, [self gettysburgAddress]);
+    XCTAssertNil(error);
+    XCTAssertEqual(fetcher.statusCode, (NSInteger)200);
+    [expectation fulfill];
+  }];
+  [self waitForExpectationsWithTimeout:_timeoutInterval handler:nil];
+  [self assertCallbacksReleasedForFetcher:fetcher];
+
+  WAIT_FOR_START_STOP_NOTIFICATION_EXPECTATIONS();
+
+  NSArray *removedURLs = fetcher.recordingFileManager.removedURLs;
+  XCTAssertEqual(fetcher.recordingFileManager.nilRemovalCount, (NSUInteger)0);
+  XCTAssertEqual(removedURLs.count, (NSUInteger)3);
+  for (id entry in removedURLs) {
+    XCTAssertTrue([entry isKindOfClass:[NSURL class]]);
+    NSURL *removedURL = (NSURL *)entry;
+    XCTAssertTrue([removedURL.lastPathComponent hasPrefix:@"GTMUpload_temp_"]);
+    XCTAssertNotEqualObjects(removedURL, bigFileURL);
+    XCTAssertFalse([[NSFileManager defaultManager] fileExistsAtPath:removedURL.path]);
+  }
+  XCTAssertTrue([[NSFileManager defaultManager] fileExistsAtPath:bigFileURL.path]);
+
+  [self removeTemporaryFileURL:bigFileURL];
 }
 
 @end

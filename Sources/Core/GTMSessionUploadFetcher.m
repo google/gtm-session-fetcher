@@ -1793,9 +1793,17 @@ NSString *const kGTMSessionFetcherUploadInitialBackoffStartedNotification =
   }
 }
 
+- (NSFileManager *)uploadCleanupFileManager {
+  return [NSFileManager defaultManager];
+}
+
 - (void)destroyChunkFetcher {
   @synchronized(self) {
     GTMSessionMonitorSynchronized(self);
+
+    if (!_chunkFetcher) {
+      return;
+    }
 
     if (_fetcherInFlight == _chunkFetcher) {
       _fetcherInFlight = nil;
@@ -1804,11 +1812,10 @@ NSString *const kGTMSessionFetcherUploadInitialBackoffStartedNotification =
     [_chunkFetcher stopFetching];
 
     NSURL *chunkFileURL = _chunkFetcher.bodyFileURL;
-    BOOL wasTemporaryUploadFile = ![chunkFileURL isEqual:_uploadFileURL];
+    BOOL wasTemporaryUploadFile = (chunkFileURL != nil) && ![chunkFileURL isEqual:_uploadFileURL];
     if (wasTemporaryUploadFile) {
       NSError *error;
-      [[NSFileManager defaultManager] removeItemAtURL:chunkFileURL error:&error];
-      if (error) {
+      if (![[self uploadCleanupFileManager] removeItemAtURL:chunkFileURL error:&error]) {
         GTMSESSION_LOG_DEBUG(@"removingItemAtURL failed: %@\n%@", error, chunkFileURL);
       }
     }
