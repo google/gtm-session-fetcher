@@ -948,13 +948,6 @@ static void TestProgressBlock(GTMSessionUploadFetcher *fetcher, int64_t bytesSen
   [self removeTemporaryFileURL:bigFileURL];
 }
 
-// This appears to be hang/fail when testing macOS with Xcode 8. The
-// waitForExpectationsWithTimeout runs longer than the 4 minutes, before dying.
-// And while it is running, something bad seems to happen as the machine can
-// become almost unusable.  Once the test is killed things return to normal.
-// TODO: Revisit this and the macOS value for
-// kGTMSessionUploadFetcherMaximumDemandBufferSize, as it cound be too large.
-#if TARGET_OS_IPHONE
 - (void)testHugeFileHandleSingleChunkedUploadFetch {
   CREATE_START_STOP_NOTIFICATION_EXPECTATIONS(3, 3);
 
@@ -1005,7 +998,6 @@ static void TestProgressBlock(GTMSessionUploadFetcher *fetcher, int64_t bytesSen
 
   [self removeTemporaryFileURL:hugeFileURL];
 }
-#endif  // TARGET_OS_IPHONE
 
 - (void)testBigFileURLResumeUploadFetch {
   CREATE_START_STOP_NOTIFICATION_EXPECTATIONS(3, 3);
