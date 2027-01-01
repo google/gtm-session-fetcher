@@ -369,73 +369,75 @@ static void AcceptCallback(CFSocketRef socket, CFSocketCallBackType callBackType
     case NSStreamEventOpenCompleted:
       break;
     case NSStreamEventHasBytesAvailable: {
-      NSInputStream *inputStream = connDict[kInputStream];
-      NSAssert(aStream == inputStream, @"Unexpected output stream has bytes");
+      @autoreleasepool {
+        NSInputStream *inputStream = connDict[kInputStream];
+        NSAssert(aStream == inputStream, @"Unexpected output stream has bytes");
 
-      enum EnumType : NSUInteger { kMaxReadDataChunkSize = 32768 };
-      NSMutableData *readData = [[NSMutableData alloc] init];
-      uint8_t readDataBytes[kMaxReadDataChunkSize];
-      NSInteger readDataSize = [inputStream read:readDataBytes maxLength:kMaxReadDataChunkSize];
-      if (readDataSize == -1) {
-        NSLog(@"..Read stream error = %@", [aStream streamError]);
-        [self closeConnection:connDict];
-        return;
-      }
-      if (readDataSize == 0) {
-        // remote side closed
-        [self closeReadConnection:connDict];
-        return;
-      }
-      [readData appendBytes:readDataBytes length:(NSUInteger)readDataSize];
-
-      @try {
-        GTMHTTPRequestMessage *request = connDict[kRequest];
-        [request appendData:readData];
-
-        // Is the request complete yet?
-        if ([request isComplete]) {
+        enum EnumType : NSUInteger { kMaxReadDataChunkSize = 32768 };
+        NSMutableData *readData = [[NSMutableData alloc] init];
+        uint8_t readDataBytes[kMaxReadDataChunkSize];
+        NSInteger readDataSize = [inputStream read:readDataBytes maxLength:kMaxReadDataChunkSize];
+        if (readDataSize == -1) {
+          NSLog(@"..Read stream error = %@", [aStream streamError]);
+          [self closeConnection:connDict];
+          return;
+        }
+        if (readDataSize == 0) {
+          // remote side closed
           [self closeReadConnection:connDict];
-          GTMHTTPResponseMessage *response = nil;
-          @try {
-            // Off to the delegate
-            response = [_delegate httpServer:self handleRequest:request];
-          } @catch (NSException *e) {
-            NSLog(@"Exception trying to handle http request: %@", e);
-          }  // COV_NF_LINE - radar 5851992 only reachable w/ an uncaught exception, un-testable
+          return;
+        }
+        [readData appendBytes:readDataBytes length:(NSUInteger)readDataSize];
 
-          if (!response) {
-            // No response, shut it down
-            NSLog(@"..No applicable response, so closing connection");
-            [self closeConnection:connDict];
-          } else {
-            // We don't support connection reuse,
-            // so we add (force) the header to close every connection.
-            [response setValue:@"close" forHeaderField:@"Connection"];
-            connDict[kResponse] = [response serializedData];
-            connDict[kResponseOffset] = @0;
-            NSOutputStream *outputStream = connDict[kOutputStream];
-            [outputStream scheduleInRunLoop:[NSRunLoop currentRunLoop]
-                                    forMode:NSDefaultRunLoopMode];
-            if (response.delaySeconds) {
-              dispatch_time_t delayTime =
-                  dispatch_time(DISPATCH_TIME_NOW, (int64_t)(response.delaySeconds * NSEC_PER_SEC));
-              dispatch_after(delayTime, dispatch_get_main_queue(), ^{
-                @try {
-                  [outputStream open];
-                } @catch (NSException *e) {
-                  NSLog(@"Exception while doing a delayed response open: %@", e);
-                }  // COV_NF_LINE - radar 5851992 only reachable w/ an uncaught exception,
-                   // un-testable
-              });
+        @try {
+          GTMHTTPRequestMessage *request = connDict[kRequest];
+          [request appendData:readData];
+
+          // Is the request complete yet?
+          if ([request isComplete]) {
+            [self closeReadConnection:connDict];
+            GTMHTTPResponseMessage *response = nil;
+            @try {
+              // Off to the delegate
+              response = [_delegate httpServer:self handleRequest:request];
+            } @catch (NSException *e) {
+              NSLog(@"Exception trying to handle http request: %@", e);
+            }  // COV_NF_LINE - radar 5851992 only reachable w/ an uncaught exception, un-testable
+
+            if (!response) {
+              // No response, shut it down
+              NSLog(@"..No applicable response, so closing connection");
+              [self closeConnection:connDict];
             } else {
-              [outputStream open];
+              // We don't support connection reuse,
+              // so we add (force) the header to close every connection.
+              [response setValue:@"close" forHeaderField:@"Connection"];
+              connDict[kResponse] = [response serializedData];
+              connDict[kResponseOffset] = @0;
+              NSOutputStream *outputStream = connDict[kOutputStream];
+              [outputStream scheduleInRunLoop:[NSRunLoop currentRunLoop]
+                                      forMode:NSDefaultRunLoopMode];
+              if (response.delaySeconds) {
+                dispatch_time_t delayTime = dispatch_time(
+                    DISPATCH_TIME_NOW, (int64_t)(response.delaySeconds * NSEC_PER_SEC));
+                dispatch_after(delayTime, dispatch_get_main_queue(), ^{
+                  @try {
+                    [outputStream open];
+                  } @catch (NSException *e) {
+                    NSLog(@"Exception while doing a delayed response open: %@", e);
+                  }  // COV_NF_LINE - radar 5851992 only reachable w/ an uncaught exception,
+                     // un-testable
+                });
+              } else {
+                [outputStream open];
+              }
             }
           }
-        }
-      } @catch (NSException *e) {  // COV_NF_START
-        NSLog(@"exception while read data: %@", e);
-        // exception while dealing with the connection, close it
-      }  // COV_NF_END
+        } @catch (NSException *e) {  // COV_NF_START
+          NSLog(@"exception while read data: %@", e);
+          // exception while dealing with the connection, close it
+        }  // COV_NF_END
+      }
       break;
     }
     case NSStreamEventHasSpaceAvailable: {
@@ -513,6 +515,9 @@ static void AcceptCallback(CFSocketRef socket, CFSocketCallBackType callBackType
 @implementation GTMHTTPRequestMessage {
   CFHTTPMessageRef _message;
   GTMChunkReader *_chunkReader;
+  BOOL _headerComplete;
+  int64_t _expectedContentLength;
+  NSMutableData *_accumulatedBody;
 }
 
 - (instancetype)init {
@@ -542,6 +547,9 @@ static void AcceptCallback(CFSocketRef socket, CFSocketCallBackType callBackType
 }
 
 - (NSData *)body {
+  if (_accumulatedBody != nil) {
+    return [_accumulatedBody copy];
+  }
   return CFBridgingRelease(CFHTTPMessageCopyBody(_message));
 }
 
@@ -559,20 +567,14 @@ static void AcceptCallback(CFSocketRef socket, CFSocketCallBackType callBackType
 #pragma mark - Private
 
 - (BOOL)isComplete {
-  if (![self isHeaderComplete]) {
+  if (!_headerComplete) {
     return NO;
   }
   if (_chunkReader != nil) {
     return NO;
   }
-  int64_t contentLength = [self contentLength];
-  if (contentLength == 0) {
-    return YES;
-  }
-  NSData *body = self.body;
-  NSUInteger bodyLength = body.length;
-  if (contentLength > (int64_t)bodyLength) {
-    return NO;
+  if (_accumulatedBody != nil) {
+    return (int64_t)_accumulatedBody.length >= _expectedContentLength;
   }
   return YES;
 }
@@ -587,21 +589,30 @@ static void AcceptCallback(CFSocketRef socket, CFSocketCallBackType callBackType
   if (dataLength == 0) {
     return NO;
   }
-  // If currently processing a Chunked encode, then continue processing it.
-  if ([self isHeaderComplete] && (_chunkReader != nil)) {
-    if (![_chunkReader writeData:data]) {
-      return NO;
+  if (_headerComplete) {
+    if (_chunkReader != nil) {
+      // Currently processing a Chunked encode, so continue processing it.
+      if (![_chunkReader writeData:data]) {
+        return NO;
+      }
+    } else if (_accumulatedBody != nil) {
+      // Currently accumulating a non-chunked body, append directly in O(1) amortized time.
+      [_accumulatedBody appendData:data];
+    } else {
+      // Request is already complete; ignore any extra pipelined bytes.
+      NSLog(@"Got %lu extra bytes on http request, ignoring them", (unsigned long)data.length);
     }
   } else {
-    // Not currently handling a Chunked encode, so pass data to system handler.
-    Boolean didAppend = CFHTTPMessageAppendBytes(_message, data.bytes, (CFIndex)data.length);
+    // Headers are not yet complete, so pass data to system handler.
+    Boolean didAppend = CFHTTPMessageAppendBytes(_message, data.bytes, dataLength);
     NSAssert(didAppend, @"Failed to append bytes to request message");
     if (!didAppend) {
       return NO;
     }
     if ([self isHeaderComplete]) {
+      _headerComplete = YES;
       // Header is complete. Check if this is a Chunked encode.
-      NSData *body = self.body;
+      NSData *body = CFBridgingRelease(CFHTTPMessageCopyBody(_message));
       if ([self isChunked]) {
         _chunkReader = [[GTMChunkReader alloc] init];
         if (body != nil) {
@@ -611,14 +622,28 @@ static void AcceptCallback(CFSocketRef socket, CFSocketCallBackType callBackType
           }
         }
       } else {
-        int64_t contentLength = [self contentLength];
+        _expectedContentLength = [self contentLength];
+        if (_expectedContentLength < 0) {
+          _expectedContentLength = 0;
+        }
         NSUInteger bodyLength = body.length;
-        if (contentLength < (int64_t)bodyLength) {
+        if (_expectedContentLength < (int64_t)bodyLength) {
           // We got extra (probably someone trying to pipeline on us), trim the extra data.
-          NSData *newBody = [NSData dataWithBytes:body.bytes length:(NSUInteger)contentLength];
+          NSData *newBody =
+              [NSData dataWithBytes:body.bytes length:(NSUInteger)_expectedContentLength];
           [self setBody:newBody];
           NSLog(@"Got %lu extra bytes on http request, ignoring them",
-                (unsigned long)(bodyLength - (unsigned long)contentLength));
+                (unsigned long)(bodyLength - (NSUInteger)_expectedContentLength));
+        } else if (_expectedContentLength > (int64_t)bodyLength) {
+          // Accumulate the remaining body bytes in an NSMutableData to avoid O(N^2) copies via
+          // CFHTTPMessageCopyBody on each read.
+          [self setBody:nil];
+          NSUInteger capacity =
+              (NSUInteger)MIN(_expectedContentLength, (int64_t)(128 * 1024 * 1024));
+          _accumulatedBody = [[NSMutableData alloc] initWithCapacity:capacity];
+          if (bodyLength > 0) {
+            [_accumulatedBody appendData:body];
+          }
         }
       }
     }
@@ -627,6 +652,17 @@ static void AcceptCallback(CFSocketRef socket, CFSocketCallBackType callBackType
   if (_chunkReader.isComplete) {
     [self setBody:_chunkReader.accumulatedData];
     _chunkReader = nil;
+  }
+  // Non-chunked body received in its entirety, so trim any excess and make it the body.
+  if (_accumulatedBody != nil && (int64_t)_accumulatedBody.length >= _expectedContentLength) {
+    if ((int64_t)_accumulatedBody.length > _expectedContentLength) {
+      // We got extra (probably someone trying to pipeline on us), trim the extra data.
+      NSUInteger extraLength = _accumulatedBody.length - (NSUInteger)_expectedContentLength;
+      [_accumulatedBody setLength:(NSUInteger)_expectedContentLength];
+      NSLog(@"Got %lu extra bytes on http request, ignoring them", (unsigned long)extraLength);
+    }
+    [self setBody:_accumulatedBody];
+    _accumulatedBody = nil;
   }
   return YES;
 }
