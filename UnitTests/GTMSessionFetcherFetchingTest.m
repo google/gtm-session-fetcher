@@ -58,6 +58,7 @@ NSString *const kGTMGettysburgFileName = @"gettysburgaddress.txt";
                         redirectURL:(nullable NSURL *)redirectURL;
 - (NSString *)createSessionIdentifierWithMetadata:(NSDictionary *)metadata;
 - (BOOL)userStoppedFetching;
+- (void)setDownloadedData:(nullable NSData *)data;
 @end
 
 @interface TestIdentifierMetadataFecher : GTMSessionFetcher
@@ -68,6 +69,115 @@ NSString *const kGTMGettysburgFileName = @"gettysburgaddress.txt";
 - (nullable NSDictionary *)sessionIdentifierMetadataUnsynchronized {
   return self.testIdentifierMetadata;
 }
+@end
+
+// NSMutableData subclass that throws NSMallocException on appendData: after a configurable number
+// of successful appends, simulating Foundation buffer-growth failure under memory pressure.
+@interface TestThrowingMutableData : NSMutableData
+@property(nonatomic, assign) NSUInteger successfulAppendsBeforeThrow;
+@end
+
+@implementation TestThrowingMutableData {
+  NSMutableData *_backingData;
+  NSUInteger _appendCount;
+}
+
+- (instancetype)init {
+  self = [super init];
+  if (self) {
+    _backingData = [[NSMutableData alloc] init];
+  }
+  return self;
+}
+
+- (NSUInteger)length {
+  return _backingData.length;
+}
+
+- (const void *)bytes {
+  return _backingData.bytes;
+}
+
+- (void *)mutableBytes {
+  return _backingData.mutableBytes;
+}
+
+- (void)setLength:(NSUInteger)length {
+  [_backingData setLength:length];
+}
+
+- (void)appendData:(NSData *)other {
+  if (_appendCount >= _successfulAppendsBeforeThrow) {
+    [NSException raise:NSMallocException format:@"Failed to grow buffer"];
+  }
+  _appendCount++;
+  [_backingData appendData:other];
+}
+
+- (id)mutableCopyWithZone:(nullable NSZone *)zone {
+  TestThrowingMutableData *copy = [[[self class] allocWithZone:zone] init];
+  if (copy) {
+    [copy->_backingData setData:_backingData];
+    copy->_successfulAppendsBeforeThrow = _successfulAppendsBeforeThrow;
+    copy->_appendCount = _appendCount;
+  }
+  return copy;
+}
+
+@end
+
+// NSProxy wrapping a real NSURLSessionDataTask so unoverridden NSURLSessionTask /
+// NSURLSessionDataTask selectors and class checks forward to a real Foundation task.
+@interface TestCancellableDataTaskProxy : NSProxy
+@property(nonatomic, strong, nullable) NSURLResponse *overrideResponse;
+@property(nonatomic, assign) BOOL simulateCompletedState;
+@property(nonatomic, assign, readonly) NSUInteger cancelCount;
+@property(nonatomic, copy, nullable) void (^onCancel)(void);
++ (instancetype)proxyForDataTask:(NSURLSessionDataTask *)dataTask;
+@end
+
+@implementation TestCancellableDataTaskProxy {
+  NSURLSessionDataTask *_dataTask;
+}
+
++ (instancetype)proxyForDataTask:(NSURLSessionDataTask *)dataTask {
+  TestCancellableDataTaskProxy *proxy = [self alloc];
+  proxy->_dataTask = dataTask;
+  return proxy;
+}
+
+- (nullable NSURLResponse *)response {
+  return _overrideResponse ?: _dataTask.response;
+}
+
+- (NSURLSessionTaskState)state {
+  return _simulateCompletedState ? NSURLSessionTaskStateCompleted : _dataTask.state;
+}
+
+- (void)cancel {
+  _cancelCount++;
+  if (_onCancel) {
+    _onCancel();
+  }
+  [_dataTask cancel];
+}
+
+- (BOOL)isKindOfClass:(Class)aClass {
+  return [_dataTask isKindOfClass:aClass];
+}
+
+- (BOOL)respondsToSelector:(SEL)aSelector {
+  return [_dataTask respondsToSelector:aSelector];
+}
+
+- (void)forwardInvocation:(NSInvocation *)invocation {
+  [invocation invokeWithTarget:_dataTask];
+}
+
+- (nullable NSMethodSignature *)methodSignatureForSelector:(SEL)sel {
+  return [_dataTask methodSignatureForSelector:sel];
+}
+
 @end
 
 // Base class for fetcher and chunked upload tests.
@@ -4549,6 +4659,295 @@ typedef void (^StopFetchingCallbackTestBlock)(GTMSessionFetcher *fetcher);
                                                            redirectURL:toNSURL(testCase[1])];
     XCTAssertEqual(isSameOrigin, [testCase[2] boolValue], @"Failed for %@ -> %@", testCase[0],
                    testCase[1]);
+  }
+}
+
+#pragma mark - Receive Data Exception Tests
+
+- (void)testReceiveDataAllocationExceptionCancelsAndFailsFetch {
+  if (!_isServerRunning) return;
+
+  CREATE_START_STOP_NOTIFICATION_EXPECTATIONS(1, 1);
+
+  FetcherNotificationsCounter *fnctr = [[FetcherNotificationsCounter alloc] init];
+
+  NSString *localURLString = [self localURLStringToTestFileName:kGTMGettysburgFileName];
+  GTMSessionFetcher *fetcher = [self fetcherWithURLString:localURLString];
+  fetcher.allowLocalhostRequest = YES;
+
+  __block BOOL receivedProgressCalled = NO;
+  fetcher.receivedProgressBlock = ^(int64_t bytesWritten, int64_t totalBytesWritten) {
+    receivedProgressCalled = YES;
+  };
+
+  __block __weak NSData *weakBuffer = nil;
+  __weak GTMSessionFetcher *weakFetcher = fetcher;
+  fetcher.didReceiveResponseBlock =
+      ^(NSURLResponse *response,
+        GTMSessionFetcherDidReceiveResponseDispositionBlock dispositionBlock) {
+        GTMSessionFetcher *strongFetcher = weakFetcher;
+        XCTAssertNotNil(strongFetcher);
+        @autoreleasepool {
+          TestThrowingMutableData *throwingData = [[TestThrowingMutableData alloc] init];
+          [strongFetcher setDownloadedData:throwingData];
+          weakBuffer = strongFetcher.downloadedData;
+          XCTAssertNotNil(weakBuffer);
+        }
+        dispositionBlock(NSURLSessionResponseAllow);
+      };
+
+  XCTestExpectation *expectation = [self expectationWithDescription:@"completion handler"];
+  [fetcher beginFetchWithCompletionHandler:^(NSData *data, NSError *error) {
+    XCTAssertNil(data);
+    XCTAssertNotNil(error);
+    XCTAssertEqualObjects(error.domain, kGTMSessionFetcherErrorDomain);
+    XCTAssertEqual(error.code, GTMSessionFetcherErrorDownloadFailed);
+    XCTAssertTrue([error.localizedDescription containsString:@"Failed to grow buffer"], @"%@",
+                  error);
+    XCTAssertNil(fetcher.downloadedData);
+    XCTAssertEqual(fetcher.downloadedLength, 0);
+    XCTAssertNil(weakBuffer);
+    XCTAssertFalse(receivedProgressCalled);
+    [expectation fulfill];
+  }];
+  [self waitForExpectationsWithTimeout:_timeoutInterval handler:nil];
+  [self assertCallbacksReleasedForFetcher:fetcher];
+
+  WAIT_FOR_START_STOP_NOTIFICATION_EXPECTATIONS();
+
+  XCTAssertEqual(fnctr.fetchStarted, 1, @"%@", fnctr.fetchersStartedDescriptions);
+  XCTAssertEqual(fnctr.fetchStopped, 1, @"%@", fnctr.fetchersStoppedDescriptions);
+  XCTAssertEqual(fnctr.fetchCompletionInvoked, 1);
+  XCTAssertEqual(fnctr.retryDelayStarted, 0);
+  XCTAssertEqual(fnctr.retryDelayStopped, 0);
+#if GTM_BACKGROUND_TASK_FETCHING
+  [self waitForBackgroundTaskEndedNotifications:fnctr];
+  XCTAssertEqual(fnctr.backgroundTasksStarted.count, (NSUInteger)1);
+  XCTAssertEqualObjects(fnctr.backgroundTasksStarted, fnctr.backgroundTasksEnded);
+#endif
+}
+
+- (void)testReceiveDataAllocationExceptionRetryClearsRecordedError {
+  if (!_isServerRunning) return;
+
+  CREATE_START_STOP_NOTIFICATION_EXPECTATIONS(2, 2);
+
+  FetcherNotificationsCounter *fnctr = [[FetcherNotificationsCounter alloc] init];
+
+  NSString *localURLString = [self localURLStringToTestFileName:kGTMGettysburgFileName];
+  GTMSessionFetcher *fetcher = [self fetcherWithURLString:localURLString];
+  fetcher.allowLocalhostRequest = YES;
+  fetcher.retryEnabled = YES;
+  fetcher.minRetryInterval = 0.01;
+
+  __block NSUInteger responseCount = 0;
+  __weak GTMSessionFetcher *weakFetcher = fetcher;
+  fetcher.didReceiveResponseBlock =
+      ^(NSURLResponse *response,
+        GTMSessionFetcherDidReceiveResponseDispositionBlock dispositionBlock) {
+        responseCount++;
+        if (responseCount == 1) {
+          GTMSessionFetcher *strongFetcher = weakFetcher;
+          XCTAssertNotNil(strongFetcher);
+          TestThrowingMutableData *throwingData = [[TestThrowingMutableData alloc] init];
+          [strongFetcher setDownloadedData:throwingData];
+        }
+        dispositionBlock(NSURLSessionResponseAllow);
+      };
+
+  __block NSUInteger retryBlockCalls = 0;
+  fetcher.retryBlock =
+      ^(BOOL suggestedWillRetry, NSError *error, GTMSessionFetcherRetryResponse response) {
+        retryBlockCalls++;
+        XCTAssertFalse(suggestedWillRetry);
+        XCTAssertEqualObjects(error.domain, kGTMSessionFetcherErrorDomain);
+        XCTAssertEqual(error.code, GTMSessionFetcherErrorDownloadFailed);
+        response(retryBlockCalls == 1);
+      };
+
+  XCTestExpectation *expectation = [self expectationWithDescription:@"retry completion handler"];
+  [fetcher beginFetchWithCompletionHandler:^(NSData *data, NSError *error) {
+    [self assertSuccessfulGettysburgFetchWithFetcher:fetcher data:data error:error];
+    [expectation fulfill];
+  }];
+  [self waitForExpectationsWithTimeout:_timeoutInterval handler:nil];
+  [self assertCallbacksReleasedForFetcher:fetcher];
+
+  WAIT_FOR_START_STOP_NOTIFICATION_EXPECTATIONS();
+
+  XCTAssertEqual(responseCount, (NSUInteger)2);
+  XCTAssertEqual(retryBlockCalls, (NSUInteger)1);
+  XCTAssertEqual(fnctr.fetchStarted, 2, @"%@", fnctr.fetchersStartedDescriptions);
+  XCTAssertEqual(fnctr.fetchStopped, 2, @"%@", fnctr.fetchersStoppedDescriptions);
+  XCTAssertEqual(fnctr.fetchCompletionInvoked, 1);
+  XCTAssertEqual(fnctr.retryDelayStarted, 1);
+  XCTAssertEqual(fnctr.retryDelayStopped, 1);
+#if GTM_BACKGROUND_TASK_FETCHING
+  [self waitForBackgroundTaskEndedNotifications:fnctr];
+  XCTAssertEqual(fnctr.backgroundTasksStarted.count, (NSUInteger)2);
+  XCTAssertEqualObjects(fnctr.backgroundTasksStarted, fnctr.backgroundTasksEnded);
+#endif
+}
+
+- (void)testReceiveDataAllocationExceptionReleasesBufferIgnoresFurtherChunksAndHandlesCompletion {
+  NSURL *testURL = [NSURL URLWithString:@"https://example.com/large"];
+  NSHTTPURLResponse *fakeResponse = [[NSHTTPURLResponse alloc] initWithURL:testURL
+                                                                statusCode:200
+                                                               HTTPVersion:@"HTTP/1.1"
+                                                              headerFields:nil];
+  NSURLSession *dummySession = [NSURLSession sharedSession];
+  NSData *chunk1 = [@"first" dataUsingEncoding:NSUTF8StringEncoding];
+  NSData *chunk2 = [@"second" dataUsingEncoding:NSUTF8StringEncoding];
+  NSData *chunk3 = [@"third" dataUsingEncoding:NSUTF8StringEncoding];
+
+  dispatch_queue_t callbackQueue =
+      dispatch_queue_create("com.google.GTMSessionFetcher.receiveDataExceptionTest",
+                            DISPATCH_QUEUE_SERIAL);
+
+  // Part 1: Verify buffer release, single cancellation outside @synchronized(self), ignoring
+  // subsequent chunks, and surfacing the recorded error even if didCompleteWithError: gets nil.
+  {
+    GTMSessionFetcher *fetcher = [GTMSessionFetcher fetcherWithURL:testURL];
+    fetcher.callbackQueue = callbackQueue;
+
+    __weak NSData *weakBuffer = nil;
+    @autoreleasepool {
+      TestThrowingMutableData *throwingData = [[TestThrowingMutableData alloc] init];
+      throwingData.successfulAppendsBeforeThrow = 1;
+      [fetcher setDownloadedData:throwingData];
+      weakBuffer = fetcher.downloadedData;
+      XCTAssertNotNil(weakBuffer);
+    }
+
+    NSURLSessionDataTask *realTask = [dummySession dataTaskWithURL:testURL];
+    TestCancellableDataTaskProxy *taskProxy =
+        [TestCancellableDataTaskProxy proxyForDataTask:realTask];
+    taskProxy.overrideResponse = fakeResponse;
+    __block BOOL cancelCheckedOutsideLock = NO;
+    __weak GTMSessionFetcher *weakFetcher = fetcher;
+    taskProxy.onCancel = ^{
+      // Accessing a synchronized property verifies -cancel is invoked outside @synchronized(self)
+      // (GTMSessionMonitorSynchronized asserts on recursive lock acquisition in debug builds).
+      XCTAssertNil(weakFetcher.downloadedData);
+      cancelCheckedOutsideLock = YES;
+    };
+
+    __block NSUInteger progressCallCount = 0;
+    fetcher.receivedProgressBlock = ^(int64_t bytesWritten, int64_t totalBytesWritten) {
+      progressCallCount++;
+    };
+
+    XCTestExpectation *completionExpectation =
+        [self expectationWithDescription:@"completion with nil task error"];
+    XCTestExpectation *completionNotificationExpectation = [[XCTNSNotificationExpectation alloc]
+        initWithName:kGTMSessionFetcherCompletionInvokedNotification
+              object:fetcher];
+    fetcher.completionHandler = ^(NSData *data, NSError *error) {
+      XCTAssertNil(data);
+      XCTAssertNotNil(error);
+      XCTAssertEqualObjects(error.domain, kGTMSessionFetcherErrorDomain);
+      XCTAssertEqual(error.code, GTMSessionFetcherErrorDownloadFailed);
+      XCTAssertTrue([error.localizedDescription containsString:@"Failed to grow buffer"], @"%@",
+                    error);
+      [completionExpectation fulfill];
+    };
+
+    id<NSURLSessionDataDelegate> sessionDelegate = (id<NSURLSessionDataDelegate>)fetcher;
+    [sessionDelegate URLSession:dummySession
+                       dataTask:(NSURLSessionDataTask *)taskProxy
+                 didReceiveData:chunk1];
+    dispatch_sync(callbackQueue, ^{
+                  });
+    XCTAssertEqual(fetcher.downloadedLength, (int64_t)chunk1.length);
+    XCTAssertEqual(taskProxy.cancelCount, (NSUInteger)0);
+    XCTAssertEqual(progressCallCount, (NSUInteger)1);
+
+    // Second chunk triggers NSMallocException.
+    [sessionDelegate URLSession:dummySession
+                       dataTask:(NSURLSessionDataTask *)taskProxy
+                 didReceiveData:chunk2];
+    dispatch_sync(callbackQueue, ^{
+                  });
+    XCTAssertNil(fetcher.downloadedData);
+    XCTAssertEqual(fetcher.downloadedLength, 0);
+    XCTAssertNil(weakBuffer);
+    XCTAssertEqual(taskProxy.cancelCount, (NSUInteger)1);
+    XCTAssertTrue(cancelCheckedOutsideLock);
+    XCTAssertEqual(progressCallCount, (NSUInteger)1);
+
+    // Subsequent chunks are ignored without reallocating or re-cancelling.
+    [sessionDelegate URLSession:dummySession
+                       dataTask:(NSURLSessionDataTask *)taskProxy
+                 didReceiveData:chunk3];
+    dispatch_sync(callbackQueue, ^{
+                  });
+    XCTAssertNil(fetcher.downloadedData);
+    XCTAssertEqual(fetcher.downloadedLength, 0);
+    XCTAssertEqual(taskProxy.cancelCount, (NSUInteger)1);
+    XCTAssertEqual(progressCallCount, (NSUInteger)1);
+
+    // Even if the task finishes with nil error before cancellation takes effect, surface the
+    // recorded download failure instead of reporting success.
+    taskProxy.simulateCompletedState = YES;
+    [sessionDelegate URLSession:dummySession
+                           task:(NSURLSessionTask *)taskProxy
+           didCompleteWithError:nil];
+    [self waitForExpectations:@[ completionExpectation, completionNotificationExpectation ]
+                      timeout:_timeoutInterval];
+  }
+
+  // Part 2: Verify didReceiveResponse: (e.g. redirect) clears the recorded error.
+  {
+    GTMSessionFetcher *fetcher = [GTMSessionFetcher fetcherWithURL:testURL];
+    fetcher.callbackQueue = callbackQueue;
+
+    TestThrowingMutableData *throwingData = [[TestThrowingMutableData alloc] init];
+    [fetcher setDownloadedData:throwingData];
+
+    NSURLSessionDataTask *realTask = [dummySession dataTaskWithURL:testURL];
+    TestCancellableDataTaskProxy *taskProxy =
+        [TestCancellableDataTaskProxy proxyForDataTask:realTask];
+    taskProxy.overrideResponse = fakeResponse;
+
+    XCTestExpectation *completionExpectation =
+        [self expectationWithDescription:@"completion after redirect reset"];
+    XCTestExpectation *completionNotificationExpectation = [[XCTNSNotificationExpectation alloc]
+        initWithName:kGTMSessionFetcherCompletionInvokedNotification
+              object:fetcher];
+    fetcher.completionHandler = ^(NSData *data, NSError *error) {
+      XCTAssertNil(error);
+      XCTAssertEqualObjects(data, chunk3);
+      [completionExpectation fulfill];
+    };
+
+    id<NSURLSessionDataDelegate> sessionDelegate = (id<NSURLSessionDataDelegate>)fetcher;
+    [sessionDelegate URLSession:dummySession
+                       dataTask:(NSURLSessionDataTask *)taskProxy
+                 didReceiveData:chunk1];
+    XCTAssertNil(fetcher.downloadedData);
+    XCTAssertEqual(taskProxy.cancelCount, (NSUInteger)1);
+
+    __block NSURLSessionResponseDisposition receivedDisposition = NSURLSessionResponseCancel;
+    [sessionDelegate URLSession:dummySession
+                       dataTask:(NSURLSessionDataTask *)taskProxy
+             didReceiveResponse:fakeResponse
+              completionHandler:^(NSURLSessionResponseDisposition disposition) {
+                receivedDisposition = disposition;
+              }];
+    XCTAssertEqual(receivedDisposition, NSURLSessionResponseAllow);
+
+    [sessionDelegate URLSession:dummySession
+                       dataTask:(NSURLSessionDataTask *)taskProxy
+                 didReceiveData:chunk3];
+    XCTAssertEqualObjects(fetcher.downloadedData, chunk3);
+    XCTAssertEqual(fetcher.downloadedLength, (int64_t)chunk3.length);
+
+    taskProxy.simulateCompletedState = YES;
+    [sessionDelegate URLSession:dummySession
+                           task:(NSURLSessionTask *)taskProxy
+           didCompleteWithError:nil];
+    [self waitForExpectations:@[ completionExpectation, completionNotificationExpectation ]
+                      timeout:_timeoutInterval];
   }
 }
 
