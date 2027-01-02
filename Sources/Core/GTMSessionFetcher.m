@@ -288,7 +288,7 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
   BOOL _userRequestedBackgroundSession;
   BOOL _usingBackgroundSession;
   NSMutableData *_Nullable _downloadedData;
-  NSError *_downloadFinishedError;
+  NSError *_Nullable _downloadFinishedError;
   NSData *_downloadResumeData;               // immutable after construction
   NSData *_Nullable _downloadTaskErrorData;  // Data for when download task fails
   NSURL *_destinationFileURL;
@@ -875,6 +875,11 @@ static GTMSessionFetcherTestBlock _Nullable gGlobalTestBlock;
 
   self.downloadedData = nil;
   self.downloadedLength = 0;
+  @synchronized(self) {
+    GTMSessionMonitorSynchronized(self);
+
+    _downloadFinishedError = nil;
+  }  // @synchronized(self)
 
   if (_servicePriority == NSIntegerMin) {
     mayDelay = NO;
@@ -2803,6 +2808,7 @@ static _Nullable id<GTMUIApplicationProtocol> gSubstituteUIApp;
 
       [self->_downloadedData setLength:0];
       self->_downloadedLength = 0;
+      self->_downloadFinishedError = nil;
 
       if (hadPreviousData && (dispositionValue != NSURLSessionResponseCancel)) {
         // Tell the accumulate block to discard prior data.
@@ -3269,6 +3275,7 @@ static _Nullable id<GTMUIApplicationProtocol> gSubstituteUIApp;
     // Observed on completing an out-of-process upload.
     return;
   }
+  BOOL shouldCancelTask = NO;
   @synchronized(self) {
     GTMSessionMonitorSynchronized(self);
 
@@ -3279,8 +3286,8 @@ static _Nullable id<GTMUIApplicationProtocol> gSubstituteUIApp;
       [self invokeOnCallbackQueueUnlessStopped:^{
         accumulateBlock(data);
       }];
-    } else if (!_userStoppedFetching) {
-      // Append to the mutable data buffer unless the fetch has been cancelled.
+    } else if (!_userStoppedFetching && _downloadFinishedError == nil) {
+      // Append to the mutable data buffer unless the fetch has been cancelled or already failed.
 
       // Resumed upload tasks may not yet have a data buffer.
       if (_downloadedData == nil) {
@@ -3291,12 +3298,37 @@ static _Nullable id<GTMUIApplicationProtocol> gSubstituteUIApp;
         _downloadedData = [[NSMutableData alloc] init];
       }
 
-      [_downloadedData appendData:data];
-      _downloadedLength = (int64_t)_downloadedData.length;
+      @try {
+        [_downloadedData appendData:data];
+        _downloadedLength = (int64_t)_downloadedData.length;
+      } @catch (NSException *exception) {
+        // Release the accumulated buffer first to free memory immediately under memory pressure
+        // before creating the error object.
+        _downloadedData = nil;
+        _downloadedLength = 0;
+
+        NSString *exceptionName = exception.name;
+        NSString *exceptionReason = exception.reason;
+        NSString *description = nil;
+        if (exceptionName.length > 0 && exceptionReason.length > 0) {
+          description = [NSString stringWithFormat:@"%@: %@", exceptionName, exceptionReason];
+        } else if (exceptionReason.length > 0) {
+          description = exceptionReason;
+        } else if (exceptionName.length > 0) {
+          description = exceptionName;
+        }
+        NSDictionary *userInfo = description ? @{NSLocalizedDescriptionKey : description} : nil;
+        _downloadFinishedError = [NSError errorWithDomain:kGTMSessionFetcherErrorDomain
+                                                     code:GTMSessionFetcherErrorDownloadFailed
+                                                 userInfo:userInfo];
+        GTMSESSION_LOG_DEBUG(@"%@ %p Failed to append %llu bytes: %@", [self class], self,
+                             (unsigned long long)bufferLength, exception);
+        shouldCancelTask = YES;
+      }
 
       // We won't hold on to receivedProgressBlock here; it's ok to not send
       // it if the transfer finishes.
-      if (self.receivedProgressBlock) {
+      if (!shouldCancelTask && self.receivedProgressBlock) {
         [self invokeOnCallbackQueueUnlessStopped:^{
           GTMSessionFetcherReceivedProgressBlock progressBlock;
           int64_t downloadedLength;
@@ -3313,6 +3345,10 @@ static _Nullable id<GTMUIApplicationProtocol> gSubstituteUIApp;
       }
     }
   }  // @synchronized(self)
+
+  if (shouldCancelTask) {
+    [dataTask cancel];
+  }
 }
 
 - (void)URLSession:(NSURLSession *)session
@@ -3526,8 +3562,10 @@ static _Nullable id<GTMUIApplicationProtocol> gSubstituteUIApp;
 #endif
     userStoppedTriggerCompletion = _userStoppedFetching && _stopFetchingTriggersCompletionHandler;
 
-    if (error == nil) {
-      error = _downloadFinishedError;
+    if (_downloadFinishedError != nil &&
+        (error == nil ||
+         ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled))) {
+      error = (NSError *_Nonnull)_downloadFinishedError;
     }
     succeeded = (error == nil && status >= 0 && status < 300);
     if (succeeded && !userStoppedTriggerCompletion) {
